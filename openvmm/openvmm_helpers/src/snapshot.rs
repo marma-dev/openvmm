@@ -49,6 +49,10 @@ pub struct SnapshotManifest {
     pub snapshot_id: guid::Guid,
     // Field 19 is reserved for `compatibility_bundle_digest` and field 20 for
     // `memory_artifacts`.
+    /// Whether `memory.bin` is independent of the original VM backing file.
+    /// Independent snapshots must be restored copy-on-write.
+    #[mesh(21)]
+    pub memory_is_independent: bool,
 }
 
 /// Validate that a snapshot manifest is compatible with the running VM config.
@@ -149,6 +153,7 @@ mod tests {
             page_size: 4096,
             architecture: "x86_64".to_string(),
             snapshot_id: TEST_ID,
+            memory_is_independent: false,
         }
     }
 

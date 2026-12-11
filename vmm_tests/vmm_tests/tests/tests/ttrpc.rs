@@ -31,6 +31,7 @@ use petri::ResolvedArtifact;
 use petri::TestChild;
 use petri::pipette::cmd;
 use petri_artifacts_vmm_test::artifacts;
+use std::io::Read;
 use std::io::Write;
 use std::net::TcpListener;
 use std::path::Path;
@@ -44,6 +45,49 @@ const PMEM_SIZE: u64 = 4 * 1024 * 1024;
 const PMEM_HOST_MARKER: &str = "ttrpc-pmem-host";
 const PMEM_GUEST_MARKER: &str = "ttrpc-pmem-guest";
 const PMEM_GUEST_OFFSET: usize = 4096;
+
+#[cfg(unix)]
+fn files_are_same(left: &Path, right: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let left = std::fs::metadata(left)?;
+    let right = std::fs::metadata(right)?;
+    Ok(left.dev() == right.dev() && left.ino() == right.ino())
+}
+
+#[cfg(windows)]
+fn files_are_same(left: &Path, right: &Path) -> std::io::Result<bool> {
+    let left = pal::windows::fs::relative::file_identity(&std::fs::File::open(left)?)?;
+    let right = pal::windows::fs::relative::file_identity(&std::fs::File::open(right)?)?;
+    Ok(left == right)
+}
+
+fn first_file_difference(left: &Path, right: &Path) -> std::io::Result<Option<u64>> {
+    let mut left = std::fs::File::open(left)?;
+    let mut right = std::fs::File::open(right)?;
+    let mut left_buf = vec![0; 1024 * 1024];
+    let mut right_buf = vec![0; 1024 * 1024];
+    let mut offset = 0;
+
+    loop {
+        let left_read = left.read(&mut left_buf)?;
+        let right_read = right.read(&mut right_buf)?;
+        if left_read != right_read {
+            return Ok(Some(offset + left_read.min(right_read) as u64));
+        }
+        if left_read == 0 {
+            return Ok(None);
+        }
+        if let Some(index) = left_buf[..left_read]
+            .iter()
+            .zip(&right_buf[..right_read])
+            .position(|(left, right)| left != right)
+        {
+            return Ok(Some(offset + index as u64));
+        }
+        offset += left_read as u64;
+    }
+}
 
 petri::test!(test_ttrpc_interface, |resolver| {
     let openvmm = resolver.require(artifacts::OPENVMM_NATIVE);
@@ -1623,7 +1667,7 @@ async fn test_ttrpc_interface(
                         vmservice::Vm::SaveVm,
                         vmservice::SaveVmRequest {
                             destination_dir: snapshot_path.to_string_lossy().into_owned(),
-                            memory_mode: vmservice::SaveMemoryMode::Unspecified as i32,
+                            memory_mode: vmservice::SaveMemoryMode::Materialize as i32,
                         },
                     )
                     .await
@@ -1642,6 +1686,18 @@ async fn test_ttrpc_interface(
                         "SaveVm should create {name}"
                     );
                 }
+                assert!(
+                    !files_are_same(&snapshot_memory_path, &snapshot_path.join("memory.bin"))?,
+                    "MATERIALIZE SaveVm must not hard-link the VM memory backing file"
+                );
+                assert_eq!(
+                    first_file_difference(
+                        &snapshot_memory_path,
+                        &snapshot_path.join("memory.bin")
+                    )?,
+                    None,
+                    "materialized memory must exactly match the live backing at Save time"
+                );
                 let props = query_props().await.unwrap();
                 assert_eq!(
                     props.state,
@@ -1654,8 +1710,8 @@ async fn test_ttrpc_interface(
                     .await
                     .unwrap_err();
 
-                // A second save is rejected, even to a new directory, because
-                // both snapshots would share the VM's memory backing file.
+                // A successful save terminally ends this VM lifecycle, so a
+                // second save is rejected for either memory publication mode.
                 let second_snapshot_path = tempdir.path().join(format!("snapshot-second-{i}"));
                 let err = client
                     .call()
@@ -1663,7 +1719,7 @@ async fn test_ttrpc_interface(
                         vmservice::Vm::SaveVm,
                         vmservice::SaveVmRequest {
                             destination_dir: second_snapshot_path.to_string_lossy().into_owned(),
-                            memory_mode: vmservice::SaveMemoryMode::Unspecified as i32,
+                            memory_mode: vmservice::SaveMemoryMode::Materialize as i32,
                         },
                     )
                     .await
@@ -1800,7 +1856,7 @@ async fn test_ttrpc_interface(
                                 destination_dir: second_snapshot_path
                                     .to_string_lossy()
                                     .into_owned(),
-                                memory_mode: vmservice::SaveMemoryMode::Unspecified as i32,
+                                memory_mode: vmservice::SaveMemoryMode::Materialize as i32,
                             },
                         )
                         .await
@@ -1809,6 +1865,13 @@ async fn test_ttrpc_interface(
                     assert_ne!(
                         second_snapshot_id, snapshot_id,
                         "each SaveVm should generate a new snapshot ID"
+                    );
+                    assert!(
+                        !files_are_same(
+                            &snapshot_path.join("memory.bin"),
+                            &second_snapshot_path.join("memory.bin")
+                        )?,
+                        "MATERIALIZE SaveVm must publish a new memory file"
                     );
                     client
                         .call()
