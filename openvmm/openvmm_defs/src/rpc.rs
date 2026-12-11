@@ -54,6 +54,11 @@ pub enum VmRpc {
     /// handle to write to (typically a temporary file that gets renamed
     /// into place on success).
     DumpState(FailableRpc<File, ()>),
+    /// Materialize the VM's logical guest RAM into a caller-provided file.
+    ///
+    /// The VM must be paused. RAM ranges are written in the same logical
+    /// order used by snapshot memory backings.
+    MaterializeMemory(FailableRpc<File, u64>),
 }
 
 #[derive(Debug, MeshPayload, thiserror::Error)]
