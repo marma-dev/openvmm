@@ -61,6 +61,7 @@ mod ioctl {
         0x49,
         kvm_userspace_memory_region2
     );
+    ioctl_write_ptr!(kvm_get_dirty_log, KVMIO, 0x42, kvm_dirty_log);
     ioctl_write_ptr!(kvm_irq_line, KVMIO, 0x61, kvm_irq_level);
     ioctl_write_ptr!(kvm_set_gsi_routing, KVMIO, 0x6a, kvm_irq_routing);
     ioctl_write_ptr!(kvm_irqfd, KVMIO, 0x76, kvm_irqfd);
@@ -256,6 +257,8 @@ pub enum Error {
     SignalMsi(#[source] nix::Error),
     #[error("SetMemoryRegion")]
     SetMemoryRegion(#[source] nix::Error),
+    #[error("GetDirtyLog")]
+    GetDirtyLog(#[source] nix::Error),
     #[error("SetMemoryAttributes")]
     SetMemoryAttributes(#[source] nix::Error),
     #[error("CreateGuestMemfd")]
@@ -944,9 +947,46 @@ impl Partition {
         addr: u64,
         readonly: bool,
     ) -> Result<()> {
+        // SAFETY: delegated with the caller's mapping-lifetime guarantee.
+        unsafe { self.set_user_memory_region_flags(slot, data, size, addr, readonly, false) }
+    }
+
+    /// Sets or clears a userspace memory slot and enables KVM dirty logging.
+    ///
+    /// # Safety
+    ///
+    /// The same requirements as [`Self::set_user_memory_region`] apply.
+    pub unsafe fn set_user_memory_region_dirty(
+        &self,
+        slot: u32,
+        data: *mut u8,
+        size: usize,
+        addr: u64,
+        readonly: bool,
+    ) -> Result<()> {
+        // SAFETY: delegated with the caller's mapping-lifetime guarantee.
+        unsafe { self.set_user_memory_region_flags(slot, data, size, addr, readonly, true) }
+    }
+
+    unsafe fn set_user_memory_region_flags(
+        &self,
+        slot: u32,
+        data: *mut u8,
+        size: usize,
+        addr: u64,
+        readonly: bool,
+        dirty_log: bool,
+    ) -> Result<()> {
+        let mut flags = 0;
+        if readonly {
+            flags |= KVM_MEM_READONLY;
+        }
+        if dirty_log {
+            flags |= KVM_MEM_LOG_DIRTY_PAGES;
+        }
         let region = kvm_userspace_memory_region {
             slot,
-            flags: if readonly { KVM_MEM_READONLY } else { 0 },
+            flags,
             guest_phys_addr: addr,
             memory_size: size as u64,
             userspace_addr: data as usize as u64,
@@ -998,6 +1038,24 @@ impl Partition {
         unsafe {
             ioctl::kvm_set_user_memory_region2(self.vm.as_raw_fd(), &region)
                 .map_err(Error::SetMemoryRegion)?;
+        }
+        Ok(())
+    }
+
+    /// Reads and clears the KVM dirty bitmap for one memory slot.
+    ///
+    /// `bitmap` must contain at least one bit for every host page in the slot.
+    pub fn get_dirty_log(&self, slot: u32, bitmap: &mut [u64]) -> Result<()> {
+        let log = kvm_dirty_log {
+            slot,
+            padding1: 0,
+            __bindgen_anon_1: kvm_dirty_log__bindgen_ty_1 {
+                dirty_bitmap: bitmap.as_mut_ptr().cast(),
+            },
+        };
+        // SAFETY: `bitmap` remains valid for the duration of the ioctl.
+        unsafe {
+            ioctl::kvm_get_dirty_log(self.vm.as_raw_fd(), &log).map_err(Error::GetDirtyLog)?;
         }
         Ok(())
     }

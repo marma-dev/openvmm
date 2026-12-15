@@ -29,6 +29,7 @@ pub use memory::MemoryError;
 use anyhow::Context as _;
 use guestmem::GuestMemory;
 use inspect::Inspect;
+use memory::KvmDirtyMemoryState;
 use memory::KvmMemoryBackingMode;
 use memory::KvmMemoryRangeState;
 use memory_range::MemoryRange;
@@ -145,6 +146,8 @@ struct KvmPartitionInner {
     #[inspect(skip)]
     snp_launch_state: Mutex<SnpLaunchState>,
     memory: Mutex<KvmMemoryRangeState>,
+    #[inspect(skip)]
+    dirty_memory: Mutex<KvmDirtyMemoryState>,
     memory_backing_mode: KvmMemoryBackingMode,
     #[inspect(iter_by_index)]
     ram_ranges: Vec<MemoryRange>,

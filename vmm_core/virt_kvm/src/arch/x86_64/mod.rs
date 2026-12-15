@@ -592,6 +592,7 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             snp_config: self.snp_config,
             snp_launch_state: Mutex::new(SnpLaunchState::NotStarted),
             memory: Default::default(),
+            dirty_memory: Default::default(),
             memory_backing_mode,
             ram_ranges,
             hv1_enabled: self.config.hv_config.is_some(),
@@ -809,6 +810,14 @@ impl Partition for KvmPartition {
 
     fn irqfd(&self) -> Option<Arc<dyn virt::irqfd::IrqFd>> {
         Some(self.irqfd_state.clone())
+    }
+
+    fn supports_dirty_memory(&self) -> Option<&dyn virt::PartitionDirtyMemory> {
+        matches!(
+            self.inner.memory_backing_mode,
+            KvmMemoryBackingMode::Userspace
+        )
+        .then_some(self.inner.as_ref())
     }
 
     fn caps(&self) -> &virt::PartitionCapabilities {

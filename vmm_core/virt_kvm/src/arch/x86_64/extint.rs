@@ -111,6 +111,14 @@ mod tests {
 
     impl<'a> GuestRam<'a> {
         fn new(partition: &'a Partition, len: usize) -> Self {
+            Self::new_inner(partition, len, false)
+        }
+
+        fn new_dirty(partition: &'a Partition, len: usize) -> Self {
+            Self::new_inner(partition, len, true)
+        }
+
+        fn new_inner(partition: &'a Partition, len: usize, dirty_log: bool) -> Self {
             // SAFETY: creating a new anonymous mapping.
             let ptr = unsafe {
                 libc::mmap(
@@ -126,9 +134,12 @@ mod tests {
             let ptr = ptr.cast::<u8>();
             // SAFETY: the mapping stays valid until `drop` clears the slot.
             unsafe {
-                partition
-                    .set_user_memory_region(0, ptr, len, 0, false)
-                    .unwrap();
+                if dirty_log {
+                    partition.set_user_memory_region_dirty(0, ptr, len, 0, false)
+                } else {
+                    partition.set_user_memory_region(0, ptr, len, 0, false)
+                }
+                .unwrap();
             }
             Self {
                 partition,
@@ -146,6 +157,48 @@ mod tests {
                 std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(offset), data.len())
             };
         }
+    }
+
+    fn run_real_mode_code<'a>(partition: &'a Partition, code: &[u8]) -> GuestRam<'a> {
+        let ram = GuestRam::new_dirty(partition, 0x10000);
+        ram.write(CODE_GPA, code);
+        let vp = partition.vp(0);
+        let mut sregs = vp.get_sregs().unwrap();
+        sregs.cs.selector = 0;
+        sregs.cs.base = 0;
+        vp.set_sregs(&sregs).unwrap();
+        vp.set_regs(&kvm_regs {
+            rip: CODE_GPA,
+            rflags: RFlags::new().with_reserved_must_be_1(true).into(),
+            ..Default::default()
+        })
+        .unwrap();
+        vp.set_mp_state(KVM_MP_STATE_RUNNABLE).unwrap();
+        let mut runner = vp.runner();
+        assert!(matches!(runner.run().unwrap(), Exit::IoOut { .. }));
+        ram
+    }
+
+    #[test]
+    fn kvm_dirty_log_tracks_guest_writes_not_reads() {
+        kvm::init();
+        let kvm = Kvm::new().unwrap();
+        let mut partition = kvm.new_vm(VmType::Default).unwrap();
+        partition.add_vp(0).unwrap();
+
+        // mov byte ptr [0x3000], al; out 0x80, al
+        let ram = run_real_mode_code(&partition, &[0xa2, 0x00, 0x30, 0xe6, 0x80]);
+        let mut bitmap = [0u64];
+        partition.get_dirty_log(0, &mut bitmap).unwrap();
+        assert_ne!(bitmap[0] & (1 << 3), 0);
+        drop(ram);
+
+        // mov al, byte ptr [0x3000]; out 0x80, al
+        let ram = run_real_mode_code(&partition, &[0xa0, 0x00, 0x30, 0xe6, 0x80]);
+        bitmap = [0];
+        partition.get_dirty_log(0, &mut bitmap).unwrap();
+        assert_eq!(bitmap[0] & (1 << 3), 0);
+        drop(ram);
     }
 
     impl Drop for GuestRam<'_> {

@@ -844,6 +844,7 @@ impl virt::ProtoPartition for KvmProtoPartition<'_> {
         let partition = Arc::new(KvmPartitionInner {
             kvm: self.vm,
             memory: Default::default(),
+            dirty_memory: Default::default(),
             memory_backing_mode: KvmMemoryBackingMode::Userspace,
             ram_ranges: config
                 .mem_layout
@@ -900,6 +901,10 @@ impl virt::ProtoPartition for KvmProtoPartition<'_> {
 impl virt::Partition for KvmPartition {
     fn initial_vp_state_source(&self) -> virt::InitialVpStateSource {
         virt::InitialVpStateSource::Registers
+    }
+
+    fn supports_dirty_memory(&self) -> Option<&dyn virt::PartitionDirtyMemory> {
+        Some(self.inner.as_ref())
     }
 
     fn supports_reset(

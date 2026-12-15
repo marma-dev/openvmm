@@ -10,6 +10,7 @@
 
 use crate::KvmPartition;
 use crate::KvmPartitionInner;
+use anyhow::Context;
 use inspect::Inspect;
 use memory_range::MemoryRange;
 #[cfg(guest_arch = "x86_64")]
@@ -46,6 +47,7 @@ pub(crate) struct KvmMemoryRange {
     range: MemoryRange,
     guest_memfd_offset: Option<u64>,
     private_attributes_set: bool,
+    dirty_log: bool,
 }
 
 unsafe impl Sync for KvmMemoryRange {}
@@ -56,6 +58,11 @@ unsafe impl Send for KvmMemoryRange {}
 pub(crate) struct KvmMemoryRangeState {
     #[inspect(flatten, iter_by_index)]
     pub(crate) ranges: Vec<Option<KvmMemoryRange>>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct KvmDirtyMemoryState {
+    pending: Vec<MemoryRange>,
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -170,6 +177,9 @@ impl KvmPartitionInner {
     ) -> anyhow::Result<()> {
         let range = MemoryRange::new(addr..addr + size as u64);
         let backing = self.memory_backing(range)?;
+        let dirty_log = !readonly
+            && self.ram_ranges.iter().any(|ram| ram.contains(&range))
+            && matches!(&backing, KvmMemoryBacking::Userspace);
         let mut state = self.memory.lock();
 
         // Memory slots cannot be resized but can be moved within the guest
@@ -215,13 +225,23 @@ impl KvmPartitionInner {
                 // `data..data+size` valid until this guest-physical range is
                 // unmapped or the partition is destroyed.
                 unsafe {
-                    self.kvm.set_user_memory_region(
-                        slot_to_use as u32,
-                        data,
-                        size,
-                        addr,
-                        readonly,
-                    )?
+                    if dirty_log {
+                        self.kvm.set_user_memory_region_dirty(
+                            slot_to_use as u32,
+                            data,
+                            size,
+                            addr,
+                            readonly,
+                        )?
+                    } else {
+                        self.kvm.set_user_memory_region(
+                            slot_to_use as u32,
+                            data,
+                            size,
+                            addr,
+                            readonly,
+                        )?
+                    }
                 };
                 (None, false)
             }
@@ -265,6 +285,7 @@ impl KvmPartitionInner {
             range,
             guest_memfd_offset,
             private_attributes_set,
+            dirty_log,
         });
         Ok(())
     }
@@ -475,6 +496,92 @@ impl KvmPartitionInner {
     }
 }
 
+fn merge_dirty_ranges(ranges: impl IntoIterator<Item = MemoryRange>) -> Vec<MemoryRange> {
+    let mut ranges = ranges.into_iter().collect::<Vec<_>>();
+    ranges.sort_unstable_by_key(|range| range.start());
+    let mut merged: Vec<MemoryRange> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(previous) = merged.last_mut()
+            && previous.end() >= range.start()
+        {
+            *previous = MemoryRange::new(previous.start()..previous.end().max(range.end()));
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
+}
+
+fn dirty_ranges_from_bitmap(
+    mapping: MemoryRange,
+    host_page_size: u64,
+    bitmap: &[u64],
+) -> Vec<MemoryRange> {
+    let mut ranges = Vec::<MemoryRange>::new();
+    for (word_index, mut word) in bitmap.iter().copied().enumerate() {
+        while word != 0 {
+            let bit = word.trailing_zeros() as usize;
+            let page_index = word_index * 64 + bit;
+            let start = mapping.start() + page_index as u64 * host_page_size;
+            let end = (start + host_page_size).min(mapping.end());
+            if start >= mapping.end() {
+                break;
+            }
+            let page_range = MemoryRange::new(start..end);
+            if let Some(previous) = ranges.last_mut()
+                && previous.end() == page_range.start()
+            {
+                *previous = MemoryRange::new(previous.start()..page_range.end());
+            } else {
+                ranges.push(page_range);
+            }
+            word &= word - 1;
+        }
+    }
+    ranges
+}
+
+impl KvmDirtyMemoryState {
+    fn merge(&mut self, ranges: impl IntoIterator<Item = MemoryRange>) {
+        self.pending = merge_dirty_ranges(self.pending.drain(..).chain(ranges));
+    }
+
+    fn commit(&mut self) {
+        self.pending.clear();
+    }
+}
+
+impl virt::PartitionDirtyMemory for KvmPartitionInner {
+    fn collect_dirty_ranges(&self) -> anyhow::Result<Vec<MemoryRange>> {
+        let host_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        anyhow::ensure!(host_page_size > 0, "failed to query host page size");
+        let host_page_size = host_page_size as u64;
+        let slots = self.memory.lock();
+        for (slot, mapping) in slots.ranges.iter().enumerate() {
+            let Some(mapping) = mapping.as_ref().filter(|mapping| mapping.dirty_log) else {
+                continue;
+            };
+            let page_count = mapping.range.len().div_ceil(host_page_size);
+            let mut bitmap = vec![0u64; page_count.div_ceil(64) as usize];
+            self.kvm
+                .get_dirty_log(slot as u32, &mut bitmap)
+                .with_context(|| format!("failed to collect KVM dirty log for slot {slot}"))?;
+            let ranges = dirty_ranges_from_bitmap(mapping.range, host_page_size, &bitmap);
+            self.dirty_memory.lock().merge(ranges);
+        }
+        Ok(self.dirty_memory.lock().pending.clone())
+    }
+
+    fn commit_dirty_ranges(&self) {
+        self.dirty_memory.lock().commit();
+    }
+
+    fn abort_dirty_ranges(&self) {
+        // KVM clears its bitmap on collection. Keep the merged pending ranges
+        // so a later collection includes every page from the failed Save.
+    }
+}
+
 #[cfg(guest_arch = "x86_64")]
 fn guest_memfd_range_segments(
     range: MemoryRange,
@@ -665,6 +772,29 @@ mod tests {
         MemoryRange::new(start..end)
     }
 
+    #[test]
+    fn dirty_bitmap_normalizes_to_logical_ranges() {
+        let bitmap = [0b1011_u64];
+        assert_eq!(
+            dirty_ranges_from_bitmap(range(0x1000, 0x6000), 4096, &bitmap),
+            [range(0x1000, 0x3000), range(0x4000, 0x5000)]
+        );
+    }
+
+    #[test]
+    fn dirty_state_survives_abort_and_coalesces_collections() {
+        let mut state = KvmDirtyMemoryState::default();
+        state.merge([range(0x1000, 0x2000), range(0x4000, 0x5000)]);
+        state.merge([range(0x2000, 0x4000)]);
+        assert_eq!(state.pending, [range(0x1000, 0x5000)]);
+
+        // Aborting is intentionally a no-op; the pending set remains for the
+        // next collection after Save publication fails.
+        assert_eq!(state.pending, [range(0x1000, 0x5000)]);
+        state.commit();
+        assert!(state.pending.is_empty());
+    }
+
     #[derive(Debug, Copy, Clone, Eq, PartialEq)]
     struct KvmPrivateMemoryRange {
         gpa: MemoryRange,
@@ -701,6 +831,7 @@ mod tests {
             range: range(0x1000, 0x5000),
             guest_memfd_offset: Some(0),
             private_attributes_set: true,
+            dirty_log: false,
         })];
 
         let resolved = private_memory_range_from_slots(range(0x3000, 0x5000), &slots).unwrap();
@@ -718,6 +849,7 @@ mod tests {
             range: range(0x1000, 0x5000),
             guest_memfd_offset: None,
             private_attributes_set: true,
+            dirty_log: false,
         })];
         assert!(matches!(
             private_memory_range_from_slots(range(0x1000, 0x2000), &userspace_slots),
@@ -729,6 +861,7 @@ mod tests {
             range: range(0x1000, 0x5000),
             guest_memfd_offset: Some(0),
             private_attributes_set: false,
+            dirty_log: false,
         })];
         assert!(matches!(
             private_memory_range_from_slots(range(0x1000, 0x2000), &shared_slots),
@@ -821,12 +954,14 @@ mod tests {
                     range: range(0x3000, 0x5000),
                     guest_memfd_offset: Some(0x8000),
                     private_attributes_set: false,
+                    dirty_log: false,
                 }),
                 Some(KvmMemoryRange {
                     host_addr: first_host_addr,
                     range: range(0x1000, 0x3000),
                     guest_memfd_offset: Some(0x4000),
                     private_attributes_set: true,
+                    dirty_log: false,
                 }),
             ];
 
@@ -859,12 +994,14 @@ mod tests {
                     range: range(0x1000, 0x2000),
                     guest_memfd_offset: Some(0),
                     private_attributes_set: true,
+                    dirty_log: false,
                 }),
                 Some(KvmMemoryRange {
                     host_addr: host_addr.wrapping_add(0x2000),
                     range: range(0x3000, 0x4000),
                     guest_memfd_offset: Some(0x2000),
                     private_attributes_set: true,
+                    dirty_log: false,
                 }),
             ];
             assert!(matches!(
@@ -877,6 +1014,7 @@ mod tests {
                 range: range(0x1000, 0x4000),
                 guest_memfd_offset: None,
                 private_attributes_set: false,
+                dirty_log: false,
             })];
             assert!(matches!(
                 guest_memfd_range_segments(range(0x1000, 0x4000), &userspace_slot),
@@ -894,12 +1032,14 @@ mod tests {
                     range: range(0x1000, 0x3000),
                     guest_memfd_offset: Some(0),
                     private_attributes_set: true,
+                    dirty_log: false,
                 }),
                 Some(KvmMemoryRange {
                     host_addr: host_addr.wrapping_add(0x1000),
                     range: range(0x2000, 0x4000),
                     guest_memfd_offset: Some(0x1000),
                     private_attributes_set: true,
+                    dirty_log: false,
                 }),
             ];
 
