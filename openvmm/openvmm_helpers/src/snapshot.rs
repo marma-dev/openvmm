@@ -6,10 +6,16 @@
 use mesh::payload::Protobuf;
 use mesh::payload::Timestamp;
 
+mod delta;
 mod file;
 pub mod publish;
 pub mod restore;
 
+pub use delta::MemoryDeltaExtent;
+pub use delta::MemoryDeltaIndex;
+pub use delta::MemoryDeltaIndexError;
+pub use delta::SnapshotDeltaDescriptor;
+pub use delta::SnapshotMemoryDescriptor;
 pub use publish::check_snapshot_destination;
 pub use publish::write_materialized_snapshot;
 pub use publish::write_snapshot;
@@ -47,8 +53,10 @@ pub struct SnapshotManifest {
     /// has no snapshot ID.
     #[mesh(18, encoding = "mesh::payload::encoding::ZeroCopyEncoding")]
     pub snapshot_id: guid::Guid,
-    // Field 19 is reserved for `compatibility_bundle_digest` and field 20 for
-    // `memory_artifacts`.
+    // Field 19 is reserved for `compatibility_bundle_digest`.
+    /// Describes delta memory artifacts. Absent for legacy/full snapshots.
+    #[mesh(20)]
+    pub memory_descriptor: Option<SnapshotMemoryDescriptor>,
     /// Whether `memory.bin` is independent of the original VM backing file.
     /// Independent snapshots must be restored copy-on-write.
     #[mesh(21)]
@@ -107,6 +115,15 @@ pub fn validate_manifest(
         );
     }
 
+    if let Some(descriptor) = &manifest.memory_descriptor {
+        descriptor.validate()?;
+        anyhow::ensure!(
+            !matches!(descriptor, SnapshotMemoryDescriptor::Delta(_))
+                || manifest.memory_is_independent,
+            "delta snapshots must use independent memory"
+        );
+    }
+
     Ok(())
 }
 
@@ -153,6 +170,7 @@ mod tests {
             page_size: 4096,
             architecture: "x86_64".to_string(),
             snapshot_id: TEST_ID,
+            memory_descriptor: None,
             memory_is_independent: false,
         }
     }
@@ -211,6 +229,47 @@ mod tests {
     }
 
     #[test]
+    fn decode_full_manifest_without_memory_descriptor() {
+        #[derive(Protobuf)]
+        #[mesh(package = "openvmm.snapshot")]
+        struct PreviousFullManifest {
+            #[mesh(1)]
+            version: u32,
+            #[mesh(2)]
+            created_at: Timestamp,
+            #[mesh(3)]
+            openvmm_version: String,
+            #[mesh(4)]
+            memory_size_bytes: u64,
+            #[mesh(5)]
+            vp_count: u32,
+            #[mesh(6)]
+            page_size: u32,
+            #[mesh(7)]
+            architecture: String,
+            #[mesh(18, encoding = "mesh::payload::encoding::ZeroCopyEncoding")]
+            snapshot_id: guid::Guid,
+        }
+
+        let bytes = mesh::payload::encode(PreviousFullManifest {
+            version: MANIFEST_VERSION,
+            created_at: Timestamp {
+                seconds: 1234567890,
+                nanos: 0,
+            },
+            openvmm_version: "test-0.1.0".into(),
+            memory_size_bytes: 1024,
+            vp_count: 2,
+            page_size: 4096,
+            architecture: "x86_64".into(),
+            snapshot_id: TEST_ID,
+        });
+        let manifest: SnapshotManifest = mesh::payload::decode(&bytes).unwrap();
+        assert!(manifest.memory_descriptor.is_none());
+        validate_manifest(&manifest, "x86_64", 1024, 2, 4096).unwrap();
+    }
+
+    #[test]
     fn write_snapshot_creates_dir() {
         let dir = tempfile::tempdir().unwrap();
         let snap_dir = dir.path().join("a").join("b").join("c");
@@ -223,6 +282,20 @@ mod tests {
         assert!(snap_dir.join("manifest.bin").exists());
         assert!(snap_dir.join("state.bin").exists());
         assert!(snap_dir.join("memory.bin").exists());
+    }
+
+    #[test]
+    fn delta_manifest_requires_independent_memory() {
+        let mut manifest = test_manifest();
+        manifest.memory_descriptor =
+            Some(SnapshotMemoryDescriptor::Delta(SnapshotDeltaDescriptor {
+                parent_snapshot_id: OTHER_ID,
+                parent_memory_generation: 1,
+                index_file: "memory.delta.index".into(),
+                data_file: "memory.delta".into(),
+            }));
+        let err = validate_manifest(&manifest, "x86_64", 1024, 2, 4096).unwrap_err();
+        assert!(err.to_string().contains("independent memory"));
     }
 
     #[test]
