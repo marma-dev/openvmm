@@ -581,12 +581,29 @@ pub trait Partition: 'static + Hv1 + Inspect + Send + Sync {
         None
     }
 
+    /// Returns dirty guest-memory tracking, if supported by this backend.
+    fn supports_dirty_memory(&self) -> Option<&dyn PartitionDirtyMemory> {
+        None
+    }
+
     /// Get the partition capabilities for this partition.
     fn caps(&self) -> &PartitionCapabilities;
 
     /// Forces the run_vp call to yield to the scheduler (i.e. return
     /// Poll::Pending).
     fn request_yield(&self, vp_index: VpIndex);
+}
+
+/// Collects and commits backend-owned guest-memory dirty state.
+pub trait PartitionDirtyMemory: Send + Sync {
+    /// Collects all pages dirtied since the last committed collection.
+    fn collect_dirty_ranges(&self) -> anyhow::Result<Vec<MemoryRange>>;
+
+    /// Commits the most recent collected set and starts a new epoch.
+    fn commit_dirty_ranges(&self);
+
+    /// Retains the most recent collected set after a failed Save.
+    fn abort_dirty_ranges(&self);
 }
 
 /// X86-specific partition methods.
