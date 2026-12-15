@@ -41,6 +41,7 @@ use crate::serial_io::connect_serial;
 use crate::serial_io::file_serial;
 use crate::vm_controller::GuestPowerActions;
 use crate::vm_controller::InspectTarget;
+use crate::vm_controller::SaveSnapshotParams;
 use crate::vm_controller::VmController;
 use crate::vm_controller::VmControllerEvent;
 use crate::vm_controller::VmControllerRpc;
@@ -1970,8 +1971,10 @@ impl VmService {
                 anyhow!(Code::FailedPrecondition).context("SaveVM requires a running or paused VM")
             );
         }
-        // The snapshot shares the VM's memory backing file, so only one
-        // snapshot per VM is allowed.
+        let (memory_mode, save_params) = parse_save_snapshot_params(&request)?;
+
+        // A successful SaveVM cannot be followed by ResumeVM, so reject another
+        // save regardless of memory publication mode.
         if self.snapshot_saved {
             return Err(anyhow!(Code::FailedPrecondition)
                 .context("VM already saved; tear down the VM or restore the snapshot"));
@@ -1980,7 +1983,7 @@ impl VmService {
             .vm_controller
             .clone()
             .ok_or_else(|| anyhow!(Code::FailedPrecondition).context("VM not created yet"))?;
-        if self.memory_backing_file.is_none() {
+        if memory_mode != vmservice::SaveMemoryMode::Delta && self.memory_backing_file.is_none() {
             return Err(anyhow!(Code::FailedPrecondition)
                 .context("SaveVM requires MemoryConfig.backing_file_path"));
         }
@@ -1998,7 +2001,7 @@ impl VmService {
         self.lifecycle = VmLifecycle::Paused;
 
         let result = controller
-            .call(VmControllerRpc::SaveSnapshot, request.destination_dir)
+            .call(VmControllerRpc::SaveSnapshot, save_params)
             .await
             .map_err(anyhow::Error::from)
             .and_then(|r| r.map_err(anyhow::Error::from));
@@ -2007,11 +2010,13 @@ impl VmService {
                 snapshot_id: snapshot_id.to_string(),
             }),
             Err(err) => {
-                // On failure the controller removes the files it created, so
-                // no snapshot references guest memory and the VM may be
-                // resumed. The prechecks above ensure the controller paused
-                // the VM before failing, so the VM stays paused.
-                self.snapshot_saved = false;
+                // Full-memory failures occur before publication and may be
+                // resumed. A DELTA commit acknowledgment failure is
+                // uncertain: publication may have completed, so keep that VM
+                // terminal to avoid resuming after a committed snapshot.
+                if memory_mode != vmservice::SaveMemoryMode::Delta {
+                    self.snapshot_saved = false;
+                }
                 Err(err).context("snapshot failed")
             }
         }
@@ -3541,9 +3546,61 @@ fn build_vhost_user_device(
     anyhow::bail!("vhost-user is only supported on unix hosts")
 }
 
+fn parse_save_snapshot_params(
+    request: &vmservice::SaveVmRequest,
+) -> anyhow::Result<(vmservice::SaveMemoryMode, SaveSnapshotParams)> {
+    let memory_mode = vmservice::SaveMemoryMode::from_i32(request.memory_mode)
+        .ok_or_else(|| anyhow!(Code::InvalidArgument))
+        .with_context(|| format!("unknown SaveVM memory mode {}", request.memory_mode))?;
+    let destination_dir = request.destination_dir.clone();
+    let params = match memory_mode {
+        vmservice::SaveMemoryMode::Unspecified | vmservice::SaveMemoryMode::Link => {
+            if request.parent_snapshot_id.is_some() || request.parent_memory_generation.is_some() {
+                return Err(anyhow!(Code::InvalidArgument)
+                    .context("parent snapshot identity is only valid for DELTA SaveVM"));
+            }
+            SaveSnapshotParams::link(destination_dir)
+        }
+        vmservice::SaveMemoryMode::Delta => {
+            let parent_snapshot_id = request
+                .parent_snapshot_id
+                .as_deref()
+                .ok_or_else(|| {
+                    anyhow!(Code::InvalidArgument)
+                        .context("DELTA SaveVM requires parent_snapshot_id")
+                })?
+                .parse::<Guid>()
+                .map_err(|error| {
+                    anyhow!(Code::InvalidArgument)
+                        .context(format!("invalid parent_snapshot_id: {error}"))
+                })?;
+            if parent_snapshot_id.is_zero() {
+                return Err(anyhow!(Code::InvalidArgument)
+                    .context("DELTA SaveVM parent_snapshot_id must not be zero"));
+            }
+
+            let parent_memory_generation = request
+                .parent_memory_generation
+                .filter(|generation| *generation != 0)
+                .ok_or_else(|| {
+                    anyhow!(Code::InvalidArgument)
+                        .context("DELTA SaveVM requires a non-zero parent_memory_generation")
+                })?;
+
+            SaveSnapshotParams::delta(
+                destination_dir,
+                parent_snapshot_id,
+                parent_memory_generation,
+            )
+        }
+    };
+    Ok((memory_mode, params))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vm_controller::SaveSnapshotMemoryMode;
     use test_with_tracing::test;
     #[cfg(target_os = "linux")]
     use vfio_assigned_device_resources::BarAddressConfig;
@@ -3800,6 +3857,63 @@ mod tests {
             backend: Some(vmservice::PmemBackend { kind: Some(kind) }),
             read_only,
         }
+    }
+
+    #[test]
+    fn parses_delta_save_snapshot_params() {
+        let parent_snapshot_id = Guid::new_random();
+        let (memory_mode, params) = parse_save_snapshot_params(&vmservice::SaveVmRequest {
+            destination_dir: "snapshot".into(),
+            memory_mode: vmservice::SaveMemoryMode::Delta as i32,
+            parent_snapshot_id: Some(parent_snapshot_id.to_string()),
+            parent_memory_generation: Some(7),
+        })
+        .unwrap();
+
+        assert_eq!(memory_mode, vmservice::SaveMemoryMode::Delta);
+        assert_eq!(params.dir, "snapshot");
+        assert!(matches!(
+            params.memory_mode,
+            SaveSnapshotMemoryMode::Delta {
+                parent_snapshot_id: id,
+                parent_memory_generation: 7,
+            } if id == parent_snapshot_id
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_delta_save_snapshot_params() {
+        for (parent_snapshot_id, parent_memory_generation) in [
+            (None, Some(7)),
+            (Some("not-a-guid".into()), Some(7)),
+            (Some(Guid::ZERO.to_string()), Some(7)),
+            (Some(Guid::new_random().to_string()), None),
+            (Some(Guid::new_random().to_string()), Some(0)),
+        ] {
+            let request = vmservice::SaveVmRequest {
+                destination_dir: "snapshot".into(),
+                memory_mode: vmservice::SaveMemoryMode::Delta as i32,
+                parent_snapshot_id,
+                parent_memory_generation,
+            };
+            let error = parse_save_snapshot_params(&request).err().unwrap();
+            assert_eq!(
+                error.root_cause().downcast_ref::<Code>().copied(),
+                Some(Code::InvalidArgument)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_parent_lineage_for_full_save_modes() {
+        let request = vmservice::SaveVmRequest {
+            destination_dir: "snapshot".into(),
+            memory_mode: vmservice::SaveMemoryMode::Link as i32,
+            parent_snapshot_id: Some(Guid::new_random().to_string()),
+            parent_memory_generation: Some(7),
+        };
+
+        assert!(parse_save_snapshot_params(&request).is_err());
     }
 
     #[test]

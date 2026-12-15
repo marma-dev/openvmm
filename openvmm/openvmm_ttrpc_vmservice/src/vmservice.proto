@@ -970,8 +970,23 @@ message CreateVMRequest {
     string log_id = 2;
 }
 
+enum SaveMemoryMode {
+    // Preserve the legacy hard-link behavior when omitted.
+    SAVE_MEMORY_MODE_UNSPECIFIED = 0;
+    // Publish memory.bin as a hard link to the VM's memory backing file.
+    SAVE_MEMORY_MODE_LINK = 1;
+    // Publish only pages dirtied since the specified parent memory generation.
+    SAVE_MEMORY_MODE_DELTA = 2;
+}
+
 message SaveVMRequest {
     string destination_dir = 1;
+    // Controls how guest RAM is published into the snapshot. Omitted means LINK.
+    SaveMemoryMode memory_mode = 2;
+    // Required for DELTA. Identifies the immutable parent snapshot.
+    optional string parent_snapshot_id = 3;
+    // Required for DELTA. Identifies the parent dirty-memory generation.
+    optional uint64 parent_memory_generation = 4;
 }
 
 message SaveVMResponse {

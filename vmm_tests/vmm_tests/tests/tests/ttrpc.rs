@@ -1596,6 +1596,9 @@ async fn test_ttrpc_interface(
                         vmservice::Vm::SaveVm,
                         vmservice::SaveVmRequest {
                             destination_dir: snapshot_path.to_string_lossy().into_owned(),
+                            memory_mode: vmservice::SaveMemoryMode::Unspecified as i32,
+                            parent_snapshot_id: None,
+                            parent_memory_generation: None,
                         },
                     )
                     .await
@@ -1624,6 +1627,9 @@ async fn test_ttrpc_interface(
                         vmservice::Vm::SaveVm,
                         vmservice::SaveVmRequest {
                             destination_dir: snapshot_path.to_string_lossy().into_owned(),
+                            memory_mode: vmservice::SaveMemoryMode::Link as i32,
+                            parent_snapshot_id: None,
+                            parent_memory_generation: None,
                         },
                     )
                     .await
@@ -1663,6 +1669,9 @@ async fn test_ttrpc_interface(
                         vmservice::Vm::SaveVm,
                         vmservice::SaveVmRequest {
                             destination_dir: second_snapshot_path.to_string_lossy().into_owned(),
+                            memory_mode: vmservice::SaveMemoryMode::Link as i32,
+                            parent_snapshot_id: None,
+                            parent_memory_generation: None,
                         },
                     )
                     .await
@@ -1808,6 +1817,7 @@ async fn test_ttrpc_interface(
                             vmservice::Vm::SaveVm,
                             vmservice::SaveVmRequest {
                                 destination_dir: cow_save_path.to_string_lossy().into_owned(),
+                                ..Default::default()
                             },
                         )
                         .await
@@ -1923,6 +1933,9 @@ async fn test_ttrpc_interface(
                                 destination_dir: second_snapshot_path
                                     .to_string_lossy()
                                     .into_owned(),
+                                memory_mode: vmservice::SaveMemoryMode::Link as i32,
+                                parent_snapshot_id: None,
+                                parent_memory_generation: None,
                             },
                         )
                         .await
