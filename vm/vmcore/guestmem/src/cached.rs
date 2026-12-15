@@ -400,10 +400,18 @@ impl CachedAccess<'_> {
         let (gpa, offset) = self.range(offset, size_of::<T>(), GuestMemoryOperation::Write)?;
         if let Some(mapping) = self.write_mapping {
             // SAFETY: the range is checked and the scoped pointer was admitted.
-            unsafe { trycopy::try_write_volatile(mapping.as_ptr().add(offset).cast::<T>(), value) }
-                .map_err(|fault| {
-                    self.fault(gpa, size_of::<T>(), GuestMemoryOperation::Write, fault)
-                })
+            let result = unsafe {
+                trycopy::try_write_volatile(mapping.as_ptr().add(offset).cast::<T>(), value)
+            }
+            .map_err(|fault| self.fault(gpa, size_of::<T>(), GuestMemoryOperation::Write, fault));
+            if result
+                .as_ref()
+                .is_err_and(|err| err.kind() != GuestMemoryErrorKind::OutOfRange)
+                || result.is_ok()
+            {
+                self.memory.observe_write(gpa, size_of::<T>() as u64);
+            }
+            result
         } else {
             self.memory.write_plain(gpa, value)
         }
@@ -430,8 +438,17 @@ impl CachedAccess<'_> {
         let (gpa, offset) = self.range(offset, len, GuestMemoryOperation::Write)?;
         if let Some(mapping) = self.write_mapping {
             // SAFETY: both buffers cover src.len() bytes.
-            unsafe { trycopy::try_copy(src.as_ptr(), mapping.as_ptr().add(offset), len) }
-                .map_err(|fault| self.fault(gpa, len, GuestMemoryOperation::Write, fault))
+            let result =
+                unsafe { trycopy::try_copy(src.as_ptr(), mapping.as_ptr().add(offset), len) }
+                    .map_err(|fault| self.fault(gpa, len, GuestMemoryOperation::Write, fault));
+            if result
+                .as_ref()
+                .is_err_and(|err| err.kind() != GuestMemoryErrorKind::OutOfRange)
+                || result.is_ok()
+            {
+                self.memory.observe_write(gpa, len as u64);
+            }
+            result
         } else {
             self.memory.write_at(gpa, src)
         }
@@ -458,9 +475,26 @@ mod tests {
     use super::*;
     use crate::AlignedHeapMemory;
     use crate::GuestMemoryAccess;
+    use crate::GuestMemoryDirtyTracker;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use test_with_tracing::test;
+
+    #[test]
+    fn cached_direct_writes_are_observed() {
+        let tracker = Arc::new(GuestMemoryDirtyTracker::default());
+        let memory = GuestMemory::new_with_write_observer(
+            "cached-dirty",
+            AlignedHeapMemory::new(crate::PAGE_SIZE),
+            tracker.clone(),
+        );
+        let mut cache = memory.cache_range(8, 32);
+        with_access(|scope| {
+            cache.access(scope).write_plain(0, &42u64).unwrap();
+            cache.access(scope).write_at(8, &[1, 2, 3]).unwrap();
+        });
+        assert_eq!(tracker.dirty_ranges(), [0..crate::PAGE_SIZE64]);
+    }
 
     struct MovingMemory {
         memories: [GuestMemory; 2],

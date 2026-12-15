@@ -13,6 +13,7 @@ pub mod ranges;
 use guestmem_core::ranges::PagedRange;
 use inspect::Inspect;
 use pal_event::Event;
+use parking_lot::Mutex;
 use sparse_mmap::AsMappableRef;
 use std::any::Any;
 use std::fmt::Debug;
@@ -1356,6 +1357,8 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for MultiRegionGuestMemoryAccess
 #[inspect(skip)]
 pub struct GuestMemory {
     inner: Arc<GuestMemoryInner>,
+    write_observer: Option<Arc<dyn GuestMemoryWriteObserver>>,
+    write_observer_offset: u64,
 }
 
 struct GuestMemoryInner<T: ?Sized = dyn DynGuestMemoryAccess> {
@@ -1400,6 +1403,59 @@ pub enum AccessType {
     Read = 0,
     /// Write access.
     Write = 1,
+}
+
+/// Receives successful host-side writes into guest memory.
+pub trait GuestMemoryWriteObserver: Debug + Send + Sync + 'static {
+    /// Record that `len` bytes starting at `gpa` were written.
+    fn mark_dirty(&self, gpa: u64, len: u64);
+}
+
+/// A page-granularity dirty-range accumulator for guest-memory host writes.
+#[derive(Debug, Default)]
+pub struct GuestMemoryDirtyTracker {
+    ranges: Mutex<Vec<Range<u64>>>,
+}
+
+impl GuestMemoryDirtyTracker {
+    fn ranges_mut(&self) -> parking_lot::MutexGuard<'_, Vec<Range<u64>>> {
+        self.ranges.lock()
+    }
+
+    /// Returns the currently accumulated, sorted, non-overlapping dirty ranges.
+    pub fn dirty_ranges(&self) -> Vec<Range<u64>> {
+        self.ranges_mut().clone()
+    }
+
+    /// Removes and returns the current dirty ranges, starting a new epoch.
+    pub fn take_dirty_ranges(&self) -> Vec<Range<u64>> {
+        std::mem::take(&mut *self.ranges_mut())
+    }
+
+    /// Discards the current dirty epoch.
+    pub fn clear(&self) {
+        self.ranges_mut().clear();
+    }
+}
+
+impl GuestMemoryWriteObserver for GuestMemoryDirtyTracker {
+    fn mark_dirty(&self, gpa: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let start = gpa / PAGE_SIZE64 * PAGE_SIZE64;
+        let end = gpa.saturating_add(len).saturating_add(PAGE_SIZE64 - 1) & !(PAGE_SIZE64 - 1);
+        let mut merged = start..end;
+        let mut ranges = self.ranges_mut();
+        let first = ranges.partition_point(|range| range.end < start);
+        let mut last = first;
+        while last < ranges.len() && ranges[last].start <= merged.end {
+            merged.start = merged.start.min(ranges[last].start);
+            merged.end = merged.end.max(ranges[last].end);
+            last += 1;
+        }
+        ranges.splice(first..last, [merged]);
+    }
 }
 
 /// `NonNull<u8>` that implements `Send+Sync`.
@@ -1557,6 +1613,24 @@ impl GuestMemory {
     /// `debug_name` is used to specify which guest memory is being accessed in
     /// error messages.
     pub fn new(debug_name: impl Into<Arc<str>>, imp: impl GuestMemoryAccess) -> Self {
+        Self::new_inner(debug_name.into(), imp, false, None)
+    }
+
+    /// Returns a new instance that reports successful host-side writes.
+    pub fn new_with_write_observer(
+        debug_name: impl Into<Arc<str>>,
+        imp: impl GuestMemoryAccess,
+        write_observer: Arc<dyn GuestMemoryWriteObserver>,
+    ) -> Self {
+        Self::new_inner(debug_name.into(), imp, false, Some(write_observer))
+    }
+
+    fn new_inner(
+        debug_name: Arc<str>,
+        imp: impl GuestMemoryAccess,
+        allocated: bool,
+        write_observer: Option<Arc<dyn GuestMemoryWriteObserver>>,
+    ) -> Self {
         // Install signal handlers on unix if a mapping is present.
         //
         // Skip this on miri even when there is a mapping, since the mapping may
@@ -1564,10 +1638,6 @@ impl GuestMemory {
         if imp.mapping().is_some() && !cfg!(miri) {
             trycopy::initialize_try_copy();
         }
-        Self::new_inner(debug_name.into(), imp, false)
-    }
-
-    fn new_inner(debug_name: Arc<str>, imp: impl GuestMemoryAccess, allocated: bool) -> Self {
         let regions = vec![MemoryRegion::new(&imp)];
         let supports_kernel_lock = imp.supports_kernel_lock();
         let supports_user_lock = imp.supports_user_lock();
@@ -1585,6 +1655,8 @@ impl GuestMemory {
                 supports_kernel_lock,
                 supports_user_lock,
             }),
+            write_observer,
+            write_observer_offset: 0,
         }
     }
 
@@ -1606,7 +1678,26 @@ impl GuestMemory {
     pub fn new_multi_region(
         debug_name: impl Into<Arc<str>>,
         region_size: u64,
+        imps: Vec<Option<impl GuestMemoryAccess>>,
+    ) -> Result<Self, MultiRegionError> {
+        Self::new_multi_region_inner(debug_name, region_size, imps, None)
+    }
+
+    /// Creates multi-region guest memory that reports successful host-side writes.
+    pub fn new_multi_region_with_write_observer(
+        debug_name: impl Into<Arc<str>>,
+        region_size: u64,
+        imps: Vec<Option<impl GuestMemoryAccess>>,
+        write_observer: Arc<dyn GuestMemoryWriteObserver>,
+    ) -> Result<Self, MultiRegionError> {
+        Self::new_multi_region_inner(debug_name, region_size, imps, Some(write_observer))
+    }
+
+    fn new_multi_region_inner(
+        debug_name: impl Into<Arc<str>>,
+        region_size: u64,
         mut imps: Vec<Option<impl GuestMemoryAccess>>,
+        write_observer: Option<Arc<dyn GuestMemoryWriteObserver>>,
     ) -> Result<Self, MultiRegionError> {
         // Install signal handlers.
         trycopy::initialize_try_copy();
@@ -1676,6 +1767,8 @@ impl GuestMemory {
 
         Ok(Self {
             inner: Arc::new(inner),
+            write_observer,
+            write_observer_offset: 0,
         })
     }
 
@@ -1689,7 +1782,7 @@ impl GuestMemory {
     /// different debug name, manually use `GuestMemory::new` with
     /// [`AlignedHeapMemory`].
     pub fn allocate(size: usize) -> Self {
-        Self::new_inner("heap".into(), AlignedHeapMemory::new(size), true)
+        Self::new_inner("heap".into(), AlignedHeapMemory::new(size), true, None)
     }
 
     /// If this memory is unaliased and was created via
@@ -1706,7 +1799,13 @@ impl GuestMemory {
         let inner = unsafe {
             Arc::<GuestMemoryInner<AlignedHeapMemory>>::from_raw(Arc::into_raw(self.inner).cast())
         };
-        let inner = Arc::try_unwrap(inner).map_err(|inner| Self { inner })?;
+        let write_observer = self.write_observer;
+        let write_observer_offset = self.write_observer_offset;
+        let inner = Arc::try_unwrap(inner).map_err(|inner| Self {
+            inner,
+            write_observer,
+            write_observer_offset,
+        })?;
         Ok(inner.imp)
     }
 
@@ -1760,6 +1859,29 @@ impl GuestMemory {
         f().map_err(|err| self.wrap_err(gpa_len, op, err))
     }
 
+    fn observe_write(&self, gpa: u64, len: u64) {
+        if let Some(observer) = &self.write_observer {
+            observer.mark_dirty(gpa.saturating_add(self.write_observer_offset), len);
+        }
+    }
+
+    fn with_write_op<T>(
+        &self,
+        gpa: u64,
+        len: u64,
+        op: GuestMemoryOperation,
+        f: impl FnOnce() -> Result<T, GuestMemoryBackingError>,
+    ) -> Result<T, GuestMemoryError> {
+        let result = self.with_op(Some((gpa, len)), op, f);
+        if match &result {
+            Ok(_) => true,
+            Err(err) => err.kind() != GuestMemoryErrorKind::OutOfRange,
+        } {
+            self.observe_write(gpa, len);
+        }
+        result
+    }
+
     /// Creates a smaller view into guest memory, constraining accesses within the new boundaries. For smaller ranges,
     /// some memory implementations (e.g. HDV) may choose to lock the pages into memory for faster access. Locking
     /// random guest memory may cause issues, so only opt in to this behavior when the range can be considered "owned"
@@ -1770,18 +1892,28 @@ impl GuestMemory {
         len: u64,
         allow_preemptive_locking: bool,
     ) -> Result<GuestMemory, GuestMemoryError> {
-        self.with_op(Some((offset, len)), GuestMemoryOperation::Subrange, || {
-            let allow_preemptive_locking = allow_preemptive_locking && self.supports_kernel_lock();
-            if let Some(guest_memory) =
-                self.inner
-                    .imp
-                    .subrange(offset, len, allow_preemptive_locking)?
-            {
-                Ok(guest_memory)
-            } else {
-                create_memory_subrange(self.inner.clone(), offset, len, allow_preemptive_locking)
-            }
-        })
+        let mut memory =
+            self.with_op(Some((offset, len)), GuestMemoryOperation::Subrange, || {
+                let allow_preemptive_locking =
+                    allow_preemptive_locking && self.supports_kernel_lock();
+                if let Some(guest_memory) =
+                    self.inner
+                        .imp
+                        .subrange(offset, len, allow_preemptive_locking)?
+                {
+                    Ok(guest_memory)
+                } else {
+                    create_memory_subrange(
+                        self.inner.clone(),
+                        offset,
+                        len,
+                        allow_preemptive_locking,
+                    )
+                }
+            })?;
+        memory.write_observer = self.write_observer.clone();
+        memory.write_observer_offset = self.write_observer_offset.saturating_add(offset);
+        Ok(memory)
     }
 
     /// Returns a subrange where pages from the subrange can be locked.
@@ -1981,11 +2113,9 @@ impl GuestMemory {
 
     /// Writes `src` into guest memory at address `gpa`.
     pub fn write_at(&self, gpa: u64, src: &[u8]) -> Result<(), GuestMemoryError> {
-        self.with_op(
-            Some((gpa, src.len() as u64)),
-            GuestMemoryOperation::Write,
-            || self.write_at_inner(gpa, src),
-        )
+        self.with_write_op(gpa, src.len() as u64, GuestMemoryOperation::Write, || {
+            self.write_at_inner(gpa, src)
+        })
     }
 
     fn write_at_inner(&self, gpa: u64, src: &[u8]) -> Result<(), GuestMemoryBackingError> {
@@ -1995,19 +2125,15 @@ impl GuestMemory {
 
     /// Writes `src` into guest memory at address `gpa`.
     pub fn write_from_atomic(&self, gpa: u64, src: &[AtomicU8]) -> Result<(), GuestMemoryError> {
-        self.with_op(
-            Some((gpa, src.len() as u64)),
-            GuestMemoryOperation::Write,
-            || {
-                // SAFETY: `src` is a valid buffer for reads.
-                unsafe { self.write_ptr(gpa, src.as_ptr().cast(), src.len()) }
-            },
-        )
+        self.with_write_op(gpa, src.len() as u64, GuestMemoryOperation::Write, || {
+            // SAFETY: `src` is a valid buffer for reads.
+            unsafe { self.write_ptr(gpa, src.as_ptr().cast(), src.len()) }
+        })
     }
 
     /// Writes `len` bytes of `val` into guest memory at address `gpa`.
     pub fn fill_at(&self, gpa: u64, val: u8, len: usize) -> Result<(), GuestMemoryError> {
-        self.with_op(Some((gpa, len as u64)), GuestMemoryOperation::Fill, || {
+        self.with_write_op(gpa, len as u64, GuestMemoryOperation::Fill, || {
             self.fill_at_inner(gpa, val, len)
         })
     }
@@ -2103,7 +2229,7 @@ impl GuestMemory {
     ) -> Result<(), GuestMemoryError> {
         // Note that this is const, so the match below will compile out.
         let len = size_of::<T>();
-        self.with_op(Some((gpa, len as u64)), GuestMemoryOperation::Write, || {
+        self.with_write_op(gpa, len as u64, GuestMemoryOperation::Write, || {
             self.run_on_mapping(
                 AccessType::Write,
                 gpa,
@@ -2145,7 +2271,7 @@ impl GuestMemory {
             assert!(align_of::<T>() >= size_of::<T>());
         };
         let len = size_of_val(&new);
-        self.with_op(
+        let result = self.with_op(
             Some((gpa, len as u64)),
             GuestMemoryOperation::CompareExchange,
             || {
@@ -2172,7 +2298,11 @@ impl GuestMemory {
                     },
                 )
             },
-        )
+        );
+        if matches!(&result, Ok(Ok(_))) {
+            self.observe_write(gpa, len as u64);
+        }
+        result
     }
 
     /// Reads an object from guest memory at address `gpa`.
@@ -2335,7 +2465,7 @@ impl GuestMemory {
         with_kernel_access: bool,
         gpns: &[u64],
     ) -> Result<LockedPages, GuestMemoryError> {
-        self.with_op(None, GuestMemoryOperation::Lock, || {
+        let result = self.with_op(None, GuestMemoryOperation::Lock, || {
             let supports_locking = if with_kernel_access {
                 self.supports_kernel_lock()
             } else {
@@ -2357,7 +2487,15 @@ impl GuestMemory {
                 gpns: lock.gpns.take(),
                 mem: self.inner.clone(),
             })
-        })
+        });
+        if result.is_ok() && access == AccessType::Write {
+            for &gpn in gpns {
+                if let Ok(gpa) = gpn_to_gpa(gpn) {
+                    self.observe_write(gpa, PAGE_SIZE64);
+                }
+            }
+        }
+        result
     }
 
     pub fn probe_gpns(&self, gpns: &[u64]) -> Result<(), GuestMemoryError> {
@@ -2417,6 +2555,20 @@ impl GuestMemory {
         self.with_op(None, op, || {
             let gpns = range.gpns();
             let offset = range.offset();
+            let mut apply = |addr: u64, bytes: Range<usize>| {
+                let len = bytes.len();
+                let result = f(addr, bytes);
+                let may_have_written = match &result {
+                    Ok(()) => true,
+                    Err(err) => err.kind != GuestMemoryErrorKind::OutOfRange,
+                };
+                if matches!(op, GuestMemoryOperation::Write | GuestMemoryOperation::Fill)
+                    && may_have_written
+                {
+                    self.observe_write(addr, len as u64);
+                }
+                result
+            };
 
             // Perform the operation in three phases: the first page (if it is not a
             // full page), the full pages, and the last page (if it is not a full
@@ -2428,13 +2580,13 @@ impl GuestMemory {
                 let head_len = std::cmp::min(len, PAGE_SIZE - (offset % PAGE_SIZE));
                 let addr = gpn_to_gpa(gpns[page]).map_err(GuestMemoryBackingError::gpn)?
                     + offset as u64 % PAGE_SIZE64;
-                f(addr, byte_index..byte_index + head_len)?;
+                apply(addr, byte_index..byte_index + head_len)?;
                 byte_index += head_len;
                 len -= head_len;
                 page += 1;
             }
             while len >= PAGE_SIZE {
-                f(
+                apply(
                     gpn_to_gpa(gpns[page]).map_err(GuestMemoryBackingError::gpn)?,
                     byte_index..byte_index + PAGE_SIZE,
                 )?;
@@ -2443,7 +2595,7 @@ impl GuestMemory {
                 page += 1;
             }
             if len > 0 {
-                f(
+                apply(
                     gpn_to_gpa(gpns[page]).map_err(GuestMemoryBackingError::gpn)?,
                     byte_index..byte_index + len,
                 )?;
@@ -2526,7 +2678,7 @@ impl GuestMemory {
         paged_range: PagedRange<'_>,
         mut locked_range: T,
     ) -> Result<LockedRangeImpl<'a, T>, GuestMemoryError> {
-        self.with_op(None, GuestMemoryOperation::Lock, || {
+        let result = self.with_op(None, GuestMemoryOperation::Lock, || {
             let gpns = paged_range.gpns();
             if !self.supports_kernel_lock() {
                 let gpa = gpns.first().map_or(0, |&gpn| gpn.wrapping_mul(PAGE_SIZE64));
@@ -2548,7 +2700,15 @@ impl GuestMemory {
                 gpns: lock.gpns.take(),
                 inner: locked_range,
             })
-        })
+        });
+        if result.is_ok() && access == AccessType::Write {
+            for gpn in paged_range.gpns() {
+                if let Ok(gpa) = gpn_to_gpa(*gpn) {
+                    self.observe_write(gpa, PAGE_SIZE64);
+                }
+            }
+        }
+        result
     }
 }
 
@@ -2817,6 +2977,7 @@ mod tests {
     use crate::GuestMemory;
     use crate::GuestMemoryAccess;
     use crate::GuestMemoryBackingError;
+    use crate::GuestMemoryDirtyTracker;
     use crate::GuestMemoryError;
     use crate::GuestMemorySharing;
     use crate::NonLockable;
@@ -2826,15 +2987,174 @@ mod tests {
     use crate::ProvideShareableRegions;
     use crate::ShareableRegion;
     use crate::ShareableRegionError;
+    use guestmem_core::ranges::PagedRange;
 
     use parking_lot::Mutex;
     use sparse_mmap::SparseMapping;
     use std::ptr::NonNull;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicU8;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use test_with_tracing::test;
     use thiserror::Error;
+
+    #[test]
+    fn observes_and_coalesces_host_writes() {
+        let tracker = Arc::new(GuestMemoryDirtyTracker::default());
+        let memory = GuestMemory::new_with_write_observer(
+            "dirty",
+            AlignedHeapMemory::new(8 * crate::PAGE_SIZE),
+            tracker.clone(),
+        );
+
+        let mut read = [0; 1];
+        memory.read_at(PAGE_SIZE64, &mut read).unwrap();
+        memory.write_at(0, &[]).unwrap();
+        assert!(tracker.dirty_ranges().is_empty());
+        memory.write_at(PAGE_SIZE64 - 1, &[1, 2]).unwrap();
+        memory.write_at(2 * PAGE_SIZE64, &[3]).unwrap();
+        memory.write_at(2 * PAGE_SIZE64, &[4]).unwrap();
+        memory.fill_at(3 * PAGE_SIZE64, 5, 1).unwrap();
+        memory
+            .write_from_atomic(4 * PAGE_SIZE64, &[AtomicU8::new(6)])
+            .unwrap();
+        memory.write_plain(6 * PAGE_SIZE64, &7u8).unwrap();
+        assert!(
+            memory
+                .compare_exchange(7 * PAGE_SIZE64, 0, 1u8)
+                .unwrap()
+                .is_ok()
+        );
+
+        assert_eq!(
+            tracker.dirty_ranges(),
+            [0..5 * PAGE_SIZE64, 6 * PAGE_SIZE64..8 * PAGE_SIZE64]
+        );
+
+        let before_failed_write = tracker.dirty_ranges();
+        assert!(memory.write_at(8 * PAGE_SIZE64, &[9]).is_err());
+        assert_eq!(tracker.dirty_ranges(), before_failed_write);
+
+        tracker.clear();
+        let gpns = [1, 3];
+        let range = PagedRange::new(0, 2 * crate::PAGE_SIZE, &gpns).unwrap();
+        memory
+            .write_range(&range, &[10; 2 * crate::PAGE_SIZE])
+            .unwrap();
+        assert_eq!(
+            tracker.take_dirty_ranges(),
+            [
+                PAGE_SIZE64..2 * PAGE_SIZE64,
+                3 * PAGE_SIZE64..4 * PAGE_SIZE64
+            ]
+        );
+        memory.fill_range(&range, 11).unwrap();
+        assert_eq!(
+            tracker.dirty_ranges(),
+            [
+                PAGE_SIZE64..2 * PAGE_SIZE64,
+                3 * PAGE_SIZE64..4 * PAGE_SIZE64
+            ]
+        );
+
+        let multi_tracker = Arc::new(GuestMemoryDirtyTracker::default());
+        let multi = GuestMemory::new_multi_region_with_write_observer(
+            "dirty-multi",
+            PAGE_SIZE64,
+            vec![
+                Some(AlignedHeapMemory::new(crate::PAGE_SIZE)),
+                Some(AlignedHeapMemory::new(crate::PAGE_SIZE)),
+            ],
+            multi_tracker.clone(),
+        )
+        .unwrap();
+        multi.write_at(PAGE_SIZE64, &[12]).unwrap();
+        assert_eq!(multi_tracker.dirty_ranges(), [PAGE_SIZE64..2 * PAGE_SIZE64]);
+    }
+
+    #[test]
+    fn observes_writable_locks_and_subranges() {
+        let tracker = Arc::new(GuestMemoryDirtyTracker::default());
+        let memory = GuestMemory::new_with_write_observer(
+            "dirty-locks",
+            AlignedHeapMemory::new(8 * crate::PAGE_SIZE),
+            tracker.clone(),
+        );
+
+        let subrange = memory
+            .subrange(3 * PAGE_SIZE64, PAGE_SIZE64, false)
+            .unwrap();
+        subrange.write_at(0, &[1]).unwrap();
+        assert_eq!(
+            tracker.take_dirty_ranges(),
+            [3 * PAGE_SIZE64..4 * PAGE_SIZE64]
+        );
+
+        drop(memory.lock_kernel_gpns(AccessType::Read, &[1]).unwrap());
+        assert!(tracker.dirty_ranges().is_empty());
+        drop(memory.lock_kernel_gpns(AccessType::Write, &[1]).unwrap());
+        assert_eq!(tracker.take_dirty_ranges(), [PAGE_SIZE64..2 * PAGE_SIZE64]);
+
+        struct CapturedRanges<'a>(Vec<&'a [AtomicU8]>);
+        unsafe impl<'a> crate::LockedRange<'a> for CapturedRanges<'a> {
+            fn push_sub_range(&mut self, sub_range: &'a [AtomicU8]) {
+                self.0.push(sub_range);
+            }
+        }
+        let gpns = [5];
+        let range = PagedRange::new(0, crate::PAGE_SIZE, &gpns).unwrap();
+        drop(
+            memory
+                .lock_range(AccessType::Write, range, CapturedRanges(Vec::new()))
+                .unwrap(),
+        );
+        assert_eq!(tracker.dirty_ranges(), [5 * PAGE_SIZE64..6 * PAGE_SIZE64]);
+    }
+
+    #[derive(Debug, Error)]
+    #[error("partial write failed")]
+    struct PartialWriteFailure;
+
+    struct PartialWriteBacking(AtomicU8);
+
+    // SAFETY: the one-byte backing handles both the successful prefix and the
+    // reported failure without exposing a mapping.
+    unsafe impl GuestMemoryAccess for PartialWriteBacking {
+        fn mapping(&self) -> Option<NonNull<u8>> {
+            None
+        }
+
+        fn max_address(&self) -> u64 {
+            1
+        }
+
+        unsafe fn write_fallback(
+            &self,
+            gpa: u64,
+            src: *const u8,
+            len: usize,
+        ) -> Result<(), GuestMemoryBackingError> {
+            if len > 0 {
+                // SAFETY: the caller supplies at least `len` readable bytes.
+                self.0.store(unsafe { *src }, Ordering::Relaxed);
+            }
+            Err(GuestMemoryBackingError::other(gpa, PartialWriteFailure))
+        }
+    }
+
+    #[test]
+    fn conservatively_observes_partial_write_failures() {
+        let tracker = Arc::new(GuestMemoryDirtyTracker::default());
+        let memory = GuestMemory::new_with_write_observer(
+            "partial-write",
+            PartialWriteBacking(AtomicU8::new(0)),
+            tracker.clone(),
+        );
+
+        assert!(memory.write_at(0, &[1]).is_err());
+        assert_eq!(tracker.dirty_ranges(), [0..PAGE_SIZE64]);
+    }
 
     #[derive(Debug, PartialEq, Eq)]
     enum LockOperation {
