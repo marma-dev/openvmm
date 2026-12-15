@@ -1480,6 +1480,7 @@ impl InitializedVm {
         if guest_ram.is_some() && nodes_with_ranges > 1 {
             anyhow::bail!("guest RAM source not supported with {nodes_with_ranges} memory nodes");
         }
+        let dirty_tracking = matches!(&guest_ram, Some(GuestRamSource::MapPrivate(_)));
         let mut existing_mappable = match guest_ram {
             None => None,
             Some(GuestRamSource::MapShared(fd)) => {
@@ -1497,6 +1498,7 @@ impl InitializedVm {
             )
             .vtl0_alias_map(vtl0_alias_map)
             .supports_memory_fault_resolution(supports_memory_fault_resolution)
+            .dirty_tracking(dirty_tracking)
             .x86_legacy_support(
                 matches!(cfg.load_mode, LoadMode::Pcat { .. }) || cfg.chipset.with_hyperv_vga,
             );
@@ -1562,11 +1564,13 @@ impl InitializedVm {
             .await
             .context("failed to build guest memory")?;
 
-        let gm = memory_manager
-            .client()
-            .guest_memory()
-            .await
-            .context("failed to get guest memory")?;
+        let gm = memory_manager.track_guest_memory(
+            memory_manager
+                .client()
+                .guest_memory()
+                .await
+                .context("failed to get guest memory")?,
+        );
         let mut cpuid = Vec::new();
 
         // Add in Hyper-V VMM CPUID leaves.

@@ -66,6 +66,7 @@
 //! implementation of a combined partition for VTL0 and VTL2 (and VTL1), which
 //! will require handling this very differently.
 
+mod dirty;
 mod mapping_manager;
 mod memory_manager;
 mod partition_mapper;
@@ -92,6 +93,9 @@ mod sys {
 /// On Unix, this is an empty (uninhabitable) enum.
 pub type RemoteProcess = sys::RemoteProcess;
 
+pub use dirty::RamDirtyEpoch;
+pub use dirty::RamDirtyTracker;
+pub use dirty::RamDirtyTrackingError;
 pub use mapping_manager::FileMappingMode;
 pub use mapping_manager::Mappable;
 pub use memory_manager::DeviceMemoryMapper;

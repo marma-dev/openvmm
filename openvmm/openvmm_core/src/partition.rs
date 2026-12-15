@@ -109,6 +109,9 @@ pub trait HvlitePartition: Any + Inspect + Send + Sync + RequestYield {
     /// Gets the irqfd routing interface, if supported.
     fn irqfd(&self) -> Option<Arc<dyn virt::irqfd::IrqFd>>;
 
+    /// Returns dirty guest-memory tracking, if supported by the backend.
+    fn dirty_memory(&self) -> Option<&dyn virt::PartitionDirtyMemory>;
+
     /// Returns whether virtual devices are supported.
     fn supports_virtual_devices(&self) -> bool;
 
@@ -270,6 +273,10 @@ where
 
     fn irqfd(&self) -> Option<Arc<dyn virt::irqfd::IrqFd>> {
         Partition::irqfd(self)
+    }
+
+    fn dirty_memory(&self) -> Option<&dyn virt::PartitionDirtyMemory> {
+        Partition::supports_dirty_memory(self)
     }
 
     fn supports_virtual_devices(&self) -> bool {
