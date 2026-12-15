@@ -2111,6 +2111,15 @@ impl GuestMemory {
         )
     }
 
+    /// Returns this memory with host writes reported to `write_observer`.
+    pub fn with_write_observer(
+        mut self,
+        write_observer: Arc<dyn GuestMemoryWriteObserver>,
+    ) -> Self {
+        self.write_observer = Some(write_observer);
+        self
+    }
+
     /// Writes `src` into guest memory at address `gpa`.
     pub fn write_at(&self, gpa: u64, src: &[u8]) -> Result<(), GuestMemoryError> {
         self.with_write_op(gpa, src.len() as u64, GuestMemoryOperation::Write, || {

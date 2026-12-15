@@ -65,6 +65,8 @@ pub struct GuestMemoryManager {
     supports_memory_fault_resolution: bool,
     #[inspect(skip)]
     dynamic_ram: Option<dynamic_ram::DynamicRamClient>,
+    #[inspect(skip)]
+    dirty_tracker: Option<Arc<crate::RamDirtyTracker>>,
 }
 
 /// A single RAM backing allocation — one memfd or anonymous region.
@@ -186,6 +188,9 @@ pub enum MemoryBuildError {
     /// Copy-on-write mappings are incompatible with x86 legacy support.
     #[error("copy-on-write file mapping is incompatible with x86 legacy support")]
     CopyOnWriteWithLegacy,
+    /// Dirty tracking is currently limited to authoritative copy-on-write RAM.
+    #[error("dirty tracking requires copy-on-write RAM")]
+    DirtyTrackingWithoutCopyOnWrite,
     /// Invalid hugepage size.
     #[error("hugepage size {0} must be a power of two and at least the host page size")]
     InvalidHugepageSize(MemorySize),
@@ -388,6 +393,7 @@ pub struct GuestMemoryBuilder {
     backing_requests: Vec<RamBackingRequest>,
     supports_locking: bool,
     reclaim: Option<dynamic_ram::DynamicRam>,
+    dirty_tracking: bool,
 }
 
 impl GuestMemoryBuilder {
@@ -401,6 +407,7 @@ impl GuestMemoryBuilder {
             backing_requests: Vec::new(),
             supports_locking: true,
             reclaim: None,
+            dirty_tracking: false,
         }
     }
 
@@ -458,6 +465,12 @@ impl GuestMemoryBuilder {
         self
     }
 
+    /// Enables authoritative host-write tracking for copy-on-write RAM.
+    pub fn dirty_tracking(mut self, enable: bool) -> Self {
+        self.dirty_tracking = enable;
+        self
+    }
+
     /// Enables Linux reclaim across all ordinary RAM. The granule must be a
     /// power of two at least as large as a host page. Each backing extent's
     /// guest-physical base and length must be multiples of the granule.
@@ -504,6 +517,9 @@ impl GuestMemoryBuilder {
 
         // Validate per-request constraints.
         for req in &backing_requests {
+            if self.dirty_tracking && req.file_mapping_mode != FileMappingMode::CopyOnWrite {
+                return Err(MemoryBuildError::DirtyTrackingWithoutCopyOnWrite);
+            }
             if req.private_memory && self.x86_legacy_support {
                 return Err(MemoryBuildError::PrivateMemoryWithLegacy);
             }
@@ -786,6 +802,9 @@ impl GuestMemoryBuilder {
             pin_mappings: self.pin_mappings,
             supports_memory_fault_resolution: self.supports_memory_fault_resolution,
             dynamic_ram,
+            dirty_tracker: self
+                .dirty_tracking
+                .then(|| Arc::new(crate::RamDirtyTracker::new())),
         };
         Ok(gm)
     }
@@ -837,6 +856,20 @@ const RAM_PRIORITY: u8 = 255;
 const DEVICE_PRIORITY: u8 = 0;
 
 impl GuestMemoryManager {
+    /// Returns the authoritative RAM dirty tracker, when enabled at build time.
+    pub fn dirty_tracker(&self) -> Option<&Arc<crate::RamDirtyTracker>> {
+        self.dirty_tracker.as_ref()
+    }
+
+    /// Attaches authoritative dirty tracking to a guest-memory view.
+    pub fn track_guest_memory(&self, memory: GuestMemory) -> GuestMemory {
+        if let Some(tracker) = &self.dirty_tracker {
+            memory.with_write_observer(tracker.observer())
+        } else {
+            memory
+        }
+    }
+
     /// Range-based RAM control, if reclaim was enabled for this VM.
     pub fn dynamic_ram(&self) -> Option<&dynamic_ram::DynamicRamClient> {
         self.dynamic_ram.as_ref()
@@ -1158,6 +1191,59 @@ mod tests {
         let mut file_bytes = Vec::new();
         file.read_to_end(&mut file_bytes).unwrap();
         assert_eq!(file_bytes, original);
+    }
+
+    #[async_test]
+    async fn copy_on_write_manager_tracks_the_authoritative_memory() {
+        struct Backend;
+        impl virt::PartitionDirtyMemory for Backend {
+            fn collect_dirty_ranges(&self) -> anyhow::Result<Vec<MemoryRange>> {
+                Ok(Vec::new())
+            }
+
+            fn commit_dirty_ranges(&self) {}
+
+            fn abort_dirty_ranges(&self) {}
+        }
+
+        let size = SparseMapping::page_size() as u64;
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(size).unwrap();
+        let mappable = sparse_mmap::new_mappable_from_file_copy_on_write(&file).unwrap();
+        let manager = GuestMemoryBuilder::new()
+            .dirty_tracking(true)
+            .add_backing(
+                RamBackingRequest::new(vec![MemoryRange::new(0..size)])
+                    .existing_mappable(mappable.into())
+                    .file_mapping_mode(FileMappingMode::CopyOnWrite),
+            )
+            .build(size)
+            .await
+            .unwrap();
+        let memory = manager.track_guest_memory(manager.client().guest_memory().await.unwrap());
+        memory.write_at(0, &[1]).unwrap();
+
+        let tracker = manager.dirty_tracker().unwrap();
+        let backend = Backend;
+        let epoch = tracker.prepare(Some(&backend)).unwrap();
+        assert_eq!(epoch.ranges(), [MemoryRange::new(0..size)]);
+        tracker.commit(&epoch, Some(&backend)).unwrap();
+        assert_eq!(tracker.prepare(Some(&backend)).unwrap().ranges(), []);
+    }
+
+    #[async_test]
+    async fn dirty_tracking_rejects_shared_ram() {
+        let page = SparseMapping::page_size() as u64;
+        let err = GuestMemoryBuilder::new()
+            .dirty_tracking(true)
+            .add_backing(RamBackingRequest::new(vec![MemoryRange::new(0..page)]))
+            .build(page)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            MemoryBuildError::DirtyTrackingWithoutCopyOnWrite
+        ));
     }
 
     /// A copy-on-write backing and a private anonymous backing can back one VM
