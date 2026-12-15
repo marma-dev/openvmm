@@ -59,7 +59,6 @@ pub struct SnapshotManifest {
     #[mesh(20)]
     pub memory_descriptor: Option<SnapshotMemoryDescriptor>,
     /// Whether `memory.bin` is independent of the original VM backing file.
-    /// Independent snapshots must be restored copy-on-write.
     #[mesh(21)]
     pub memory_is_independent: bool,
 }

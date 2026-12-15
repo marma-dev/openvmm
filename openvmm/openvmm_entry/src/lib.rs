@@ -2802,7 +2802,6 @@ fn prepare_snapshot_restore(
 ) -> anyhow::Result<(
     openvmm_defs::worker::SharedMemoryFd,
     mesh::payload::message::ProtobufMessage,
-    bool,
 )> {
     let snapshot = openvmm_helpers::snapshot::restore::OpenedSnapshot::open(snapshot_dir)?;
 
@@ -2827,11 +2826,7 @@ fn prepare_snapshot_restore(
         mesh::payload::decode(snapshot.state_bytes())
             .context("failed to decode saved state from snapshot")?;
 
-    Ok((
-        shared_memory_fd,
-        state_msg,
-        snapshot.manifest().memory_is_independent,
-    ))
+    Ok((shared_memory_fd, state_msg))
 }
 
 fn do_main(pidfile_guard: &mut Option<pidfile::Pidfile>) -> anyhow::Result<i32> {
@@ -3076,33 +3071,27 @@ async fn run_control_inner(
     let vm_worker = {
         let vm_host = mesh.make_host("vm", opt.log_file.clone()).await?;
 
-        let (shared_memory, saved_state, memory_is_independent) =
-            if let Some(snapshot_dir) = &opt.restore_snapshot {
-                let (fd, state_msg, memory_is_independent) =
-                    prepare_snapshot_restore(snapshot_dir, &opt)?;
-                (Some(fd), Some(state_msg), memory_is_independent)
-            } else {
-                let shared_memory = opt
-                    .memory_backing_file()
-                    .map(|path| {
-                        openvmm_helpers::shared_memory::open_memory_backing_file(
-                            path,
-                            opt.memory_size(),
-                        )
-                    })
-                    .transpose()?;
-                (shared_memory, None, false)
-            };
+        let (shared_memory, saved_state) = if let Some(snapshot_dir) = &opt.restore_snapshot {
+            let (fd, state_msg) = prepare_snapshot_restore(snapshot_dir, &opt)?;
+            (Some(fd), Some(state_msg))
+        } else {
+            let shared_memory = opt
+                .memory_backing_file()
+                .map(|path| {
+                    openvmm_helpers::shared_memory::open_memory_backing_file(
+                        path,
+                        opt.memory_size(),
+                    )
+                })
+                .transpose()?;
+            (shared_memory, None)
+        };
 
         let params = VmWorkerParameters {
             hypervisor,
             cfg: vm_config,
             saved_state,
-            guest_ram: shared_memory.map(if memory_is_independent {
-                GuestRamSource::MapPrivate
-            } else {
-                GuestRamSource::MapShared
-            }),
+            guest_ram: shared_memory.map(GuestRamSource::MapShared),
             rpc: rpc_recv,
             notify: notify_send,
         };

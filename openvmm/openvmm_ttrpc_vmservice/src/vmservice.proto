@@ -36,8 +36,7 @@ service VM {
 
     // RestoreVM creates a VM from a snapshot directory and the supplied device
     // configuration. The service must not already contain a VM. The VM stays
-    // paused unless resume is set. Link-mode snapshot memory is used in place;
-    // independently materialized memory is restored copy-on-write.
+    // paused unless resume is set. The snapshot's memory.bin is used in place.
     rpc RestoreVM(RestoreVMRequest) returns (RestoreVMResponse);
 
     // ShutdownVM requests a cooperative guest power-state change.

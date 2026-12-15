@@ -767,7 +767,6 @@ struct PreparedRestore {
     shared_memory: openvmm_defs::worker::SharedMemoryFd,
     saved_state: mesh::payload::message::ProtobufMessage,
     snapshot_id: Guid,
-    memory_is_independent: bool,
 }
 
 /// Validates the snapshot against the VM configuration and prepares its memory.
@@ -798,7 +797,6 @@ fn prepare_snapshot_restore(
         shared_memory,
         saved_state,
         snapshot_id: manifest.snapshot_id,
-        memory_is_independent: manifest.memory_is_independent,
     })
 }
 
@@ -1572,30 +1570,28 @@ impl VmService {
             .await
             .context("spawning vm process failed")?;
 
-        let (
-            shared_memory,
-            saved_state,
-            active_memory_backing_file,
-            snapshot_id,
-            memory_is_independent,
-        ) = if let Some(restore) = &restore {
-            let prepared = prepare_snapshot_restore(restore, config_mem_size, config_proc_count)?;
-            (
-                Some(prepared.shared_memory),
-                Some(prepared.saved_state),
-                (!prepared.memory_is_independent).then(|| restore.source_dir.join("memory.bin")),
-                Some(prepared.snapshot_id),
-                prepared.memory_is_independent,
-            )
-        } else {
-            let shared_memory = memory_backing_file
-                .as_ref()
-                .map(|path| {
-                    openvmm_helpers::shared_memory::open_memory_backing_file(path, config_mem_size)
-                })
-                .transpose()?;
-            (shared_memory, None, memory_backing_file, None, false)
-        };
+        let (shared_memory, saved_state, active_memory_backing_file, snapshot_id) =
+            if let Some(restore) = &restore {
+                let prepared =
+                    prepare_snapshot_restore(restore, config_mem_size, config_proc_count)?;
+                (
+                    Some(prepared.shared_memory),
+                    Some(prepared.saved_state),
+                    Some(restore.source_dir.join("memory.bin")),
+                    Some(prepared.snapshot_id),
+                )
+            } else {
+                let shared_memory = memory_backing_file
+                    .as_ref()
+                    .map(|path| {
+                        openvmm_helpers::shared_memory::open_memory_backing_file(
+                            path,
+                            config_mem_size,
+                        )
+                    })
+                    .transpose()?;
+                (shared_memory, None, memory_backing_file, None)
+            };
 
         let worker = vm_host
             .launch_worker(
@@ -1604,11 +1600,7 @@ impl VmService {
                     hypervisor: openvmm_helpers::hypervisor::choose_hypervisor()?,
                     cfg: config,
                     saved_state,
-                    guest_ram: shared_memory.map(if memory_is_independent {
-                        GuestRamSource::MapPrivate
-                    } else {
-                        GuestRamSource::MapShared
-                    }),
+                    guest_ram: shared_memory.map(GuestRamSource::MapShared),
                     rpc: recv,
                     notify: notify_send,
                 },
