@@ -271,10 +271,19 @@ mod tests {
             page_size: u32,
             #[mesh(7)]
             architecture: String,
+            #[mesh(8)]
+            state_size_bytes: u64,
+            #[mesh(12)]
+            format_magic: Vec<u8>,
+            #[mesh(13)]
+            saved_state_schema_version: u32,
+            #[mesh(14)]
+            saved_state_root_type: String,
             #[mesh(18, encoding = "mesh::payload::encoding::ZeroCopyEncoding")]
             snapshot_id: guid::Guid,
         }
 
+        let current = test_manifest();
         let bytes = mesh::payload::encode(PreviousFullManifest {
             version: MANIFEST_VERSION,
             created_at: Timestamp {
@@ -286,6 +295,10 @@ mod tests {
             vp_count: 2,
             page_size: 4096,
             architecture: "x86_64".into(),
+            state_size_bytes: 0,
+            format_magic: current.format_magic,
+            saved_state_schema_version: current.saved_state_schema_version,
+            saved_state_root_type: current.saved_state_root_type,
             snapshot_id: TEST_ID,
         });
         let manifest: SnapshotManifest = mesh::payload::decode(&bytes).unwrap();
