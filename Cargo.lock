@@ -6412,6 +6412,7 @@ dependencies = [
  "sparse_mmap",
  "tempfile",
  "test_with_tracing",
+ "thiserror 2.0.16",
  "tracing",
  "vm_resource",
 ]

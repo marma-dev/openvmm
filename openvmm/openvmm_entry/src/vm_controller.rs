@@ -507,6 +507,8 @@ impl VmController {
             page_size: crate::system_page_size(),
             architecture: crate::GUEST_ARCH.to_string(),
             snapshot_id,
+            memory_descriptor: None,
+            memory_is_independent: false,
             ..Default::default()
         };
 
