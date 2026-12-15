@@ -61,6 +61,23 @@ pub enum VmRpc {
     /// Only endpoints that opt in can be removed this way. The guest may
     /// retain stale device state. The slot can be reused after host cleanup.
     ForceRemovePcieDevice(FailableRpc<String, ()>),
+    /// Prepare a delta-memory Save and stream dirty RAM into the supplied file.
+    PrepareGuestMemorySave(FailableRpc<File, PreparedGuestMemorySave>),
+    /// Commit a prepared delta-memory Save epoch.
+    CommitGuestMemorySave(FailableRpc<u64, ()>),
+    /// Abort a prepared delta-memory Save epoch and retain its dirty ranges.
+    AbortGuestMemorySave(FailableRpc<u64, ()>),
+}
+
+/// Result of preparing a guest-memory delta in the VM worker.
+#[derive(Debug, MeshPayload)]
+pub struct PreparedGuestMemorySave {
+    /// Worker-owned identity for commit or abort.
+    pub epoch_id: u64,
+    /// Encoded memory-delta index.
+    pub index_bytes: Vec<u8>,
+    /// Exact packed delta-data file length.
+    pub data_size_bytes: u64,
 }
 
 #[derive(Debug, MeshPayload, thiserror::Error)]

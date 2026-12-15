@@ -3,6 +3,7 @@
 
 mod acpi_pcie;
 mod amd_iommu_wiring;
+mod delta;
 mod device_removal;
 mod dump;
 mod ecam_config_access;
@@ -884,6 +885,7 @@ pub(crate) struct LoadedVm {
     state_units: StateUnits,
     inner: LoadedVmInner,
     running: bool,
+    pending_memory_save: Option<membacking::RamDirtyEpoch>,
 }
 
 struct DynamicVpciDeviceEntry {
@@ -3346,6 +3348,7 @@ impl InitializedVm {
         let mut this = LoadedVm {
             state_units,
             running: false,
+            pending_memory_save: None,
             inner: LoadedVmInner {
                 driver_source,
                 resolver,
@@ -3870,7 +3873,7 @@ impl LoadedVmInner {
 impl LoadedVm {
     #[tracing::instrument(name = "resume_vm", target = "openvmm::perf", skip_all)]
     async fn resume(&mut self) -> bool {
-        if self.running {
+        if self.running || self.pending_memory_save.is_some() {
             return false;
         }
         self.state_units.start().await;
@@ -4205,7 +4208,11 @@ impl LoadedVm {
                         });
                     }
                     VmRpc::WriteMemory(rpc) => rpc.handle_failable_sync(|(gpa, bytes)| {
-                        self.inner.gm.write_at(gpa, bytes.as_slice())
+                        anyhow::ensure!(
+                            self.pending_memory_save.is_none(),
+                            "cannot write guest memory with a prepared delta"
+                        );
+                        Ok(self.inner.gm.write_at(gpa, bytes.as_slice())?)
                     }),
                     VmRpc::UpdateCliParams(rpc) => {
                         rpc.handle_failable_sync(|params| match &mut self.inner.load_mode {
@@ -4502,6 +4509,15 @@ impl LoadedVm {
                         rpc.handle_failable(async |file| self.dump_state(file).await)
                             .await
                     }
+                    VmRpc::PrepareGuestMemorySave(rpc) => {
+                        rpc.handle_failable_sync(|file| self.prepare_guest_memory_save(file))
+                    }
+                    VmRpc::CommitGuestMemorySave(rpc) => {
+                        rpc.handle_failable_sync(|epoch| self.commit_guest_memory_save(epoch))
+                    }
+                    VmRpc::AbortGuestMemorySave(rpc) => {
+                        rpc.handle_failable_sync(|epoch| self.abort_guest_memory_save(epoch))
+                    }
                 },
                 Event::Halt(Err(_)) => break,
                 Event::Halt(Ok(reason)) => {
@@ -4730,6 +4746,10 @@ impl LoadedVm {
     }
 
     async fn reset(&mut self, reload_firmware: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.pending_memory_save.is_none(),
+            "cannot reset VM with a prepared guest memory delta"
+        );
         anyhow::ensure!(self.inner.partition.supports_reset(), "reset not supported");
         let resume = self.pause().await;
 
