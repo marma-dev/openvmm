@@ -108,10 +108,6 @@ impl SaveSnapshotParams {
         }
     }
 
-    #[expect(
-        dead_code,
-        reason = "the public DELTA Save mode is wired in a follow-up commit"
-    )]
     pub fn delta(dir: String, parent_snapshot_id: Guid, parent_memory_generation: u64) -> Self {
         Self {
             dir,

@@ -954,12 +954,18 @@ enum SaveMemoryMode {
     SAVE_MEMORY_MODE_LINK = 1;
     // Copy logical guest RAM into an independent memory.bin file.
     SAVE_MEMORY_MODE_MATERIALIZE = 2;
+    // Publish only pages dirtied since the specified parent memory generation.
+    SAVE_MEMORY_MODE_DELTA = 3;
 }
 
 message SaveVMRequest {
     string destination_dir = 1;
     // Controls how guest RAM is published into the snapshot. Omitted means LINK.
     SaveMemoryMode memory_mode = 2;
+    // Required for DELTA. Identifies the immutable parent snapshot.
+    optional string parent_snapshot_id = 3;
+    // Required for DELTA. Identifies the parent dirty-memory generation.
+    optional uint64 parent_memory_generation = 4;
 }
 
 message SaveVMResponse {

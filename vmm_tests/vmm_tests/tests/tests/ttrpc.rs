@@ -1639,6 +1639,8 @@ async fn test_ttrpc_interface(
                         vmservice::SaveVmRequest {
                             destination_dir: snapshot_path.to_string_lossy().into_owned(),
                             memory_mode: vmservice::SaveMemoryMode::Unspecified as i32,
+                            parent_snapshot_id: None,
+                            parent_memory_generation: None,
                         },
                     )
                     .await
@@ -1668,6 +1670,8 @@ async fn test_ttrpc_interface(
                         vmservice::SaveVmRequest {
                             destination_dir: snapshot_path.to_string_lossy().into_owned(),
                             memory_mode: vmservice::SaveMemoryMode::Materialize as i32,
+                            parent_snapshot_id: None,
+                            parent_memory_generation: None,
                         },
                     )
                     .await
@@ -1720,6 +1724,8 @@ async fn test_ttrpc_interface(
                         vmservice::SaveVmRequest {
                             destination_dir: second_snapshot_path.to_string_lossy().into_owned(),
                             memory_mode: vmservice::SaveMemoryMode::Materialize as i32,
+                            parent_snapshot_id: None,
+                            parent_memory_generation: None,
                         },
                     )
                     .await
@@ -1857,6 +1863,8 @@ async fn test_ttrpc_interface(
                                     .to_string_lossy()
                                     .into_owned(),
                                 memory_mode: vmservice::SaveMemoryMode::Materialize as i32,
+                                parent_snapshot_id: None,
+                                parent_memory_generation: None,
                             },
                         )
                         .await
