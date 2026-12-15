@@ -56,7 +56,7 @@ pub enum VmControllerRpc {
         Rpc<RemoveVtl0ScsiDiskByNvmeNsidParams, Result<Option<u32>, mesh::error::RemoteError>>,
     ),
     /// Save a VM snapshot to a directory. Returns the generated snapshot ID.
-    SaveSnapshot(Rpc<String, Result<Guid, mesh::error::RemoteError>>),
+    SaveSnapshot(Rpc<SaveSnapshotParams, Result<Guid, mesh::error::RemoteError>>),
     /// Dump VM state (VP registers + memory) to a `.vmrs` file.
     DumpState(Rpc<String, Result<(), mesh::error::RemoteError>>),
     /// Service (update) the VTL2 firmware.
@@ -85,6 +85,40 @@ pub struct RemoveVtl0ScsiDiskByNvmeNsidParams {
     pub controller_guid: Guid,
     pub nvme_controller_guid: Guid,
     pub nsid: u32,
+}
+
+#[derive(mesh::MeshPayload)]
+pub struct SaveSnapshotParams {
+    pub dir: String,
+    pub memory_mode: SaveSnapshotMemoryMode,
+}
+
+impl SaveSnapshotParams {
+    pub fn link(dir: String) -> Self {
+        Self {
+            dir,
+            memory_mode: SaveSnapshotMemoryMode::Link,
+        }
+    }
+
+    pub fn delta(dir: String, parent_snapshot_id: Guid, parent_memory_generation: u64) -> Self {
+        Self {
+            dir,
+            memory_mode: SaveSnapshotMemoryMode::Delta {
+                parent_snapshot_id,
+                parent_memory_generation,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, mesh::MeshPayload)]
+pub enum SaveSnapshotMemoryMode {
+    Link,
+    Delta {
+        parent_snapshot_id: Guid,
+        parent_memory_generation: u64,
+    },
 }
 
 #[derive(mesh::MeshPayload)]
@@ -395,8 +429,8 @@ impl VmController {
                 req.complete(result.map_err(mesh::error::RemoteError::new));
             }
             VmControllerRpc::SaveSnapshot(req) => {
-                let (dir, req) = req.split();
-                let result = self.handle_save_snapshot(Path::new(&dir)).await;
+                let (params, req) = req.split();
+                let result = self.handle_save_snapshot(params).await;
                 req.complete(result.map_err(mesh::error::RemoteError::new));
             }
             VmControllerRpc::DumpState(req) => {
@@ -459,11 +493,17 @@ impl VmController {
         deferred.inspect(obj);
     }
 
-    async fn handle_save_snapshot(&self, dir: &Path) -> anyhow::Result<Guid> {
-        let memory_file_path = self
-            .memory_backing_file
-            .as_ref()
-            .context("save-snapshot requires --memory-backing-file")?;
+    async fn handle_save_snapshot(&self, params: SaveSnapshotParams) -> anyhow::Result<Guid> {
+        enum PreparedMemory<'a> {
+            Link(&'a Path),
+            Delta {
+                file: tempfile::NamedTempFile,
+                parent_snapshot_id: Guid,
+                parent_memory_generation: u64,
+            },
+        }
+
+        let dir = Path::new(&params.dir);
 
         // Reject an existing destination before touching the VM, so a rejected
         // save leaves the VM running. This check is best-effort: the
@@ -472,6 +512,35 @@ impl VmController {
         // overwrites existing data, so in that case the save just fails later,
         // with the VM paused.
         openvmm_helpers::snapshot::check_snapshot_destination(dir)?;
+
+        let prepared_memory = match params.memory_mode {
+            SaveSnapshotMemoryMode::Link => PreparedMemory::Link(
+                self.memory_backing_file
+                    .as_deref()
+                    .context("save-snapshot requires --memory-backing-file")?,
+            ),
+            SaveSnapshotMemoryMode::Delta {
+                parent_snapshot_id,
+                parent_memory_generation,
+            } => {
+                let parent = dir
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                fs_err::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "failed to create snapshot parent directory {}",
+                        parent.display()
+                    )
+                })?;
+                PreparedMemory::Delta {
+                    file: tempfile::NamedTempFile::new_in(parent)
+                        .context("failed to create delta memory file")?,
+                    parent_snapshot_id,
+                    parent_memory_generation,
+                }
+            }
+        };
 
         // Pause the VM.
         self.vm_rpc
@@ -489,13 +558,29 @@ impl VmController {
         // Serialize the ProtobufMessage to bytes for writing to disk.
         let saved_state_bytes = mesh::payload::encode(saved_state_msg);
 
-        // Open for write: Windows FlushFileBuffers requires write access.
-        let memory_file = fs_err::OpenOptions::new()
-            .write(true)
-            .open(memory_file_path)?;
-        memory_file
-            .sync_all()
-            .context("failed to fsync memory backing file")?;
+        let prepared_delta = match &prepared_memory {
+            PreparedMemory::Link(memory_file_path) => {
+                // Open for write: Windows FlushFileBuffers requires write access.
+                let memory_file = fs_err::OpenOptions::new()
+                    .write(true)
+                    .open(memory_file_path)?;
+                memory_file
+                    .sync_all()
+                    .context("failed to fsync memory backing file")?;
+                None
+            }
+            PreparedMemory::Delta { file, .. } => Some(
+                self.vm_rpc
+                    .call_failable(
+                        VmRpc::PrepareGuestMemorySave,
+                        file.as_file()
+                            .try_clone()
+                            .context("failed to clone delta memory file")?,
+                    )
+                    .await
+                    .context("failed to prepare guest memory delta")?,
+            ),
+        };
 
         // Build manifest.
         let snapshot_id = Guid::new_random();
@@ -507,18 +592,71 @@ impl VmController {
             page_size: crate::system_page_size(),
             architecture: crate::GUEST_ARCH.to_string(),
             snapshot_id,
-            memory_descriptor: None,
-            memory_is_independent: false,
+            memory_descriptor: match &prepared_memory {
+                PreparedMemory::Delta {
+                    parent_snapshot_id,
+                    parent_memory_generation,
+                    ..
+                } => Some(openvmm_helpers::snapshot::SnapshotMemoryDescriptor::Delta(
+                    openvmm_helpers::snapshot::SnapshotDeltaDescriptor {
+                        parent_snapshot_id: *parent_snapshot_id,
+                        parent_memory_generation: *parent_memory_generation,
+                        index_file: "memory.delta.index".into(),
+                        data_file: "memory.delta".into(),
+                    },
+                )),
+                _ => None,
+            },
+            memory_is_independent: matches!(
+                params.memory_mode,
+                SaveSnapshotMemoryMode::Delta { .. }
+            ),
             ..Default::default()
         };
 
         // Write snapshot directory.
-        openvmm_helpers::snapshot::write_snapshot(
-            dir,
-            &manifest,
-            &saved_state_bytes,
-            memory_file_path,
-        )?;
+        let publish_result = match &prepared_memory {
+            PreparedMemory::Link(memory_file_path) => openvmm_helpers::snapshot::write_snapshot(
+                dir,
+                &manifest,
+                &saved_state_bytes,
+                memory_file_path,
+            ),
+            PreparedMemory::Delta { file, .. } => {
+                let prepared = prepared_delta
+                    .as_ref()
+                    .context("guest memory delta was not prepared")?;
+                openvmm_helpers::snapshot::write_delta_snapshot(
+                    dir,
+                    &manifest,
+                    &saved_state_bytes,
+                    file.path(),
+                    &prepared.index_bytes,
+                )
+            }
+        };
+        if let Err(error) = publish_result {
+            if let (PreparedMemory::Delta { .. }, Some(prepared)) =
+                (&prepared_memory, prepared_delta.as_ref())
+            {
+                if let Err(abort_error) = self
+                    .vm_rpc
+                    .call_failable(VmRpc::AbortGuestMemorySave, prepared.epoch_id)
+                    .await
+                {
+                    anyhow::bail!(
+                        "failed to abort guest memory delta after publication error: {abort_error:#}; publication error: {error:#}"
+                    );
+                }
+            }
+            return Err(error);
+        }
+        if let Some(prepared) = prepared_delta {
+            self.vm_rpc
+                .call_failable(VmRpc::CommitGuestMemorySave, prepared.epoch_id)
+                .await
+                .context("failed to commit guest memory delta")?;
+        }
 
         // VM stays paused. Do NOT resume.
         Ok(snapshot_id)
