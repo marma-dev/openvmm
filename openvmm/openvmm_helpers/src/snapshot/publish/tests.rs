@@ -46,3 +46,105 @@ fn encoded_manifest_limit_is_inclusive_and_checked_before_creating_directories()
     assert!(err.to_string().contains("manifest.bin"), "{err:#}");
     assert!(!parent.exists());
 }
+#[test]
+fn delta_snapshot_is_atomically_published() {
+    use super::super::MemoryDeltaExtent;
+    use super::super::MemoryDeltaIndex;
+    use super::super::SnapshotDeltaDescriptor;
+    use super::super::SnapshotMemoryDescriptor;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_path = dir.path().join("prepared.delta");
+    std::fs::write(&data_path, vec![0xa5; 0x1000]).unwrap();
+    let mut manifest = test_manifest();
+    manifest.memory_size_bytes = 0x2000;
+    manifest.memory_descriptor = Some(SnapshotMemoryDescriptor::Delta(SnapshotDeltaDescriptor {
+        parent_snapshot_id: guid::guid!("7b2a8c1e-5f4d-4e3a-9b6c-0d1e2f3a4b5c"),
+        parent_memory_generation: 3,
+        index_file: "memory.delta.index".into(),
+        data_file: "memory.delta".into(),
+    }));
+    manifest.memory_is_independent = true;
+    let index = MemoryDeltaIndex::new(
+        0x1000,
+        vec![MemoryDeltaExtent {
+            memory_offset: 0x1000,
+            data_offset: 0,
+            length: 0x1000,
+        }],
+    );
+    let index_bytes = index
+        .encode(manifest.memory_size_bytes, manifest.page_size)
+        .unwrap();
+    let snapshot = dir.path().join("snapshot");
+
+    write_delta_snapshot(&snapshot, &manifest, b"state", &data_path, &index_bytes).unwrap();
+
+    assert!(snapshot.join("memory.delta").exists());
+    assert!(snapshot.join("memory.delta.index").exists());
+    assert!(snapshot.join("state.bin").exists());
+    assert!(snapshot.join("manifest.bin").exists());
+    assert!(!snapshot.join("memory.bin").exists());
+    assert_eq!(
+        std::fs::read(snapshot.join("memory.delta")).unwrap().len(),
+        0x1000
+    );
+    assert_eq!(
+        std::fs::read(snapshot.join("memory.delta.index")).unwrap(),
+        index_bytes
+    );
+    let published_manifest: SnapshotManifest =
+        mesh::payload::decode(&std::fs::read(snapshot.join("manifest.bin")).unwrap()).unwrap();
+    assert_eq!(
+        published_manifest.memory_descriptor,
+        manifest.memory_descriptor
+    );
+    assert!(std::fs::read_dir(dir.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".tmp-")
+    }));
+}
+
+#[test]
+fn delta_snapshot_rejects_data_index_mismatch_without_publishing() {
+    use super::super::MemoryDeltaExtent;
+    use super::super::MemoryDeltaIndex;
+    use super::super::SnapshotDeltaDescriptor;
+    use super::super::SnapshotMemoryDescriptor;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_path = dir.path().join("prepared.delta");
+    std::fs::write(&data_path, [0; 0x1000]).unwrap();
+    let mut manifest = test_manifest();
+    manifest.memory_size_bytes = 0x2000;
+    manifest.memory_descriptor = Some(SnapshotMemoryDescriptor::Delta(SnapshotDeltaDescriptor {
+        parent_snapshot_id: guid::guid!("7b2a8c1e-5f4d-4e3a-9b6c-0d1e2f3a4b5c"),
+        parent_memory_generation: 1,
+        index_file: "memory.delta.index".into(),
+        data_file: "memory.delta".into(),
+    }));
+    manifest.memory_is_independent = true;
+    let index = MemoryDeltaIndex::new(
+        0x2000,
+        vec![MemoryDeltaExtent {
+            memory_offset: 0,
+            data_offset: 0,
+            length: 0x1000,
+        }],
+    );
+    let err = write_delta_snapshot(
+        &dir.path().join("snapshot"),
+        &manifest,
+        b"state",
+        &data_path,
+        &index
+            .encode(manifest.memory_size_bytes, manifest.page_size)
+            .unwrap(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("does not match index length"));
+    assert!(!dir.path().join("snapshot").exists());
+}

@@ -3,7 +3,9 @@
 
 //! Writing VM snapshots to a directory.
 
+use super::MemoryDeltaIndex;
 use super::SnapshotManifest;
+use super::SnapshotMemoryDescriptor;
 use super::file::MANIFEST_FILE;
 use super::file::STATE_FILE;
 use anyhow::Context;
@@ -127,31 +129,123 @@ pub fn write_snapshot(
 
     // Hard-link memory.bin to the backing file.
     let memory_bin_path = dir.join("memory.bin");
-    let canonical_source = fs_err::canonicalize(memory_file_path)?;
-    if let Err(err) = std::fs::hard_link(&canonical_source, &memory_bin_path) {
-        if err.kind() == io::ErrorKind::CrossesDevices {
-            anyhow::bail!(
-                "memory backing file ({}) must be on the same filesystem as the snapshot \
-                 directory ({})",
-                memory_file_path.display(),
-                dir.display(),
-            );
-        }
-        return Err(err).with_context(|| {
-            format!(
-                "failed to hard-link {} -> {}",
-                canonical_source.display(),
-                memory_bin_path.display()
-            )
-        });
-    }
-    cleanup.files.push(memory_bin_path);
+    hard_link(&mut cleanup, memory_file_path, &memory_bin_path).with_context(|| {
+        format!(
+            "failed to hard-link {} -> {}",
+            memory_file_path.display(),
+            memory_bin_path.display()
+        )
+    })?;
 
     // Write the manifest last.
     write_synced(&mut cleanup, &dir.join(MANIFEST_FILE.name), &manifest_bytes)
         .context("failed to write manifest.bin")?;
 
     cleanup.disarm();
+    Ok(())
+}
+
+/// Atomically publish a snapshot whose RAM is a packed delta.
+pub fn write_delta_snapshot(
+    dir: &Path,
+    manifest: &SnapshotManifest,
+    saved_state_bytes: &[u8],
+    memory_delta_file_path: &Path,
+    memory_delta_index_bytes: &[u8],
+) -> anyhow::Result<()> {
+    super::format::validate_header(manifest)?;
+    check_snapshot_destination(dir)?;
+    let manifest_bytes = prepare_manifest(manifest, saved_state_bytes.len())?;
+    let descriptor = match manifest.memory_descriptor.as_ref() {
+        Some(SnapshotMemoryDescriptor::Delta(descriptor)) => descriptor,
+        _ => anyhow::bail!("delta snapshot manifest is missing a delta memory descriptor"),
+    };
+    descriptor.validate()?;
+    anyhow::ensure!(
+        manifest.memory_is_independent,
+        "delta snapshot memory must be independent"
+    );
+    let index = MemoryDeltaIndex::decode(memory_delta_index_bytes)?;
+    index.validate(manifest.memory_size_bytes, manifest.page_size)?;
+    let actual_data_len = fs_err::metadata(memory_delta_file_path)?.len();
+    anyhow::ensure!(
+        actual_data_len == index.data_size_bytes,
+        "delta data length {actual_data_len:#x} does not match index length {:#x}",
+        index.data_size_bytes
+    );
+
+    let parent = dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs_err::create_dir_all(parent)?;
+    let staging_name = format!(
+        ".{}.tmp-{}",
+        dir.file_name().unwrap_or_default().to_string_lossy(),
+        guid::Guid::new_random()
+    );
+    let staging_dir = parent.join(staging_name);
+    fs_err::create_dir(&staging_dir)?;
+    let mut cleanup = SnapshotCleanup {
+        files: Vec::new(),
+        dir: Some(staging_dir.clone()),
+    };
+
+    write_synced(
+        &mut cleanup,
+        &staging_dir.join(STATE_FILE.name),
+        saved_state_bytes,
+    )
+    .context("failed to write state.bin")?;
+    write_synced(
+        &mut cleanup,
+        &staging_dir.join(&descriptor.index_file),
+        memory_delta_index_bytes,
+    )
+    .with_context(|| format!("failed to write {}", descriptor.index_file))?;
+    hard_link(
+        &mut cleanup,
+        memory_delta_file_path,
+        &staging_dir.join(&descriptor.data_file),
+    )
+    .with_context(|| format!("failed to link {}", descriptor.data_file))?;
+    write_synced(
+        &mut cleanup,
+        &staging_dir.join(MANIFEST_FILE.name),
+        &manifest_bytes,
+    )
+    .context("failed to write manifest.bin")?;
+
+    fs_err::rename(&staging_dir, dir)
+        .with_context(|| format!("failed to publish snapshot to {}", dir.display()))?;
+    cleanup.disarm();
+    Ok(())
+}
+
+fn hard_link(
+    cleanup: &mut SnapshotCleanup,
+    source: &Path,
+    destination: &Path,
+) -> anyhow::Result<()> {
+    let canonical_source = fs_err::canonicalize(source)?;
+    if let Err(err) = std::fs::hard_link(&canonical_source, destination) {
+        if err.kind() == io::ErrorKind::CrossesDevices {
+            anyhow::bail!(
+                "memory backing file ({}) must be on the same filesystem as the snapshot \
+                 directory ({})",
+                source.display(),
+                destination.parent().unwrap_or(Path::new(".")).display(),
+            );
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "failed to hard-link {} -> {}",
+                canonical_source.display(),
+                destination.display()
+            )
+        });
+    }
+    cleanup.files.push(destination.to_owned());
     Ok(())
 }
 

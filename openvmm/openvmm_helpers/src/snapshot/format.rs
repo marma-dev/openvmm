@@ -31,6 +31,8 @@ impl Default for SnapshotManifest {
             saved_state_schema_version: SAVED_STATE_SCHEMA_VERSION,
             saved_state_root_type: SAVED_STATE_ROOT_TYPE.to_owned(),
             snapshot_id: guid::Guid::ZERO,
+            memory_descriptor: None,
+            memory_is_independent: false,
         }
     }
 }

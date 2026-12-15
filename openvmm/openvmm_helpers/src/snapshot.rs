@@ -18,6 +18,7 @@ pub use delta::MemoryDeltaIndexError;
 pub use delta::SnapshotDeltaDescriptor;
 pub use delta::SnapshotMemoryDescriptor;
 pub use publish::check_snapshot_destination;
+pub use publish::write_delta_snapshot;
 pub use publish::write_snapshot;
 pub use restore::read_snapshot;
 
