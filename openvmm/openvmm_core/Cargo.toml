@@ -10,11 +10,13 @@ rust-version.workspace = true
 gdb = ["vmm_core/gdb"]
 
 [dev-dependencies]
+tempfile.workspace = true
 test_with_tracing.workspace = true
 
 [dependencies]
 hypervisor_resources.workspace = true
 openvmm_defs.workspace = true
+openvmm_helpers.workspace = true
 openvmm_pcat_locator.workspace = true
 membacking.workspace = true
 amd_iommu.workspace = true

@@ -59,6 +59,23 @@ pub enum VmRpc {
     /// The VM must be paused. RAM ranges are written in the same logical
     /// order used by snapshot memory backings.
     MaterializeMemory(FailableRpc<File, u64>),
+    /// Prepare a delta-memory Save and stream dirty RAM into the supplied file.
+    PrepareGuestMemorySave(FailableRpc<File, PreparedGuestMemorySave>),
+    /// Commit a prepared delta-memory Save epoch.
+    CommitGuestMemorySave(FailableRpc<u64, ()>),
+    /// Abort a prepared delta-memory Save epoch and retain its dirty ranges.
+    AbortGuestMemorySave(FailableRpc<u64, ()>),
+}
+
+/// Result of preparing a guest-memory delta in the VM worker.
+#[derive(Debug, MeshPayload)]
+pub struct PreparedGuestMemorySave {
+    /// Worker-owned identity for commit or abort.
+    pub epoch_id: u64,
+    /// Encoded memory-delta index.
+    pub index_bytes: Vec<u8>,
+    /// Exact packed delta-data file length.
+    pub data_size_bytes: u64,
 }
 
 #[derive(Debug, MeshPayload, thiserror::Error)]
